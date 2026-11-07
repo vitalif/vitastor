@@ -31,7 +31,11 @@
 #define OSD_OP_SCRUB                17
 #define OSD_OP_DESCRIBE             18
 #define OSD_OP_SEC_LOCK             19
-#define OSD_OP_MAX                  19
+// write a versioned tombstone (deleted-marker) on the secondary OSD
+#define OSD_OP_SEC_TOMBSTONE        20
+// tombstone cleanup, internal op, never accepted from clients
+#define OSD_OP_TOMB_CLEANUP         21
+#define OSD_OP_MAX                  21
 #define OSD_RW_MAX                  64*1024*1024
 #define OSD_PROTOCOL_VERSION        1
 
@@ -48,9 +52,10 @@
 #define LOC_OUTDATED 1
 #define LOC_CORRUPTED 2
 #define LOC_INCONSISTENT 4
+// A copy that is a versioned tombstone: recorded absence, not data
+#define LOC_TOMB 8
 
 #define OSD_LIST_PRIMARY 1
-
 #define OSD_DEL_SUPPORT_LEFT_ON_DEAD 1
 #define OSD_DEL_LEFT_ON_DEAD         2
 
@@ -220,6 +225,10 @@ struct __attribute__((__packed__)) osd_reply_sec_list_t
     uint64_t stable_count;
     // flags - OSD_LIST_PRIMARY or 0
     uint64_t flags;
+    // count of trailing tombstone entries in the reply list (new in tombstone support).
+    // Reply layout is [stable][unstable][tombstones]: entries in
+    // [retval-tombstone_count .. retval) are versioned tombstones. Old OSDs report 0.
+    uint64_t tombstone_count;
 };
 
 // read, write or delete command for the primary OSD (must be within individual stripe)

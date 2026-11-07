@@ -38,9 +38,11 @@ int extend_missing_stripes(osd_rmw_stripe_t *stripes, osd_num_t *osd_set, int pg
 
 void* alloc_read_buffer(osd_rmw_stripe_t *stripes, int read_pg_size, uint64_t add_size);
 
+// zero_missing: roles absent from read_osd_set are provable zeroes (a recorded
+// deletion under the head), not incomplete data - never refuse for them
 void* calc_rmw(void *request_buf, osd_rmw_stripe_t *stripes, osd_num_t *read_osd_set,
     uint64_t pg_size, uint64_t pg_minsize, uint64_t pg_cursize, osd_num_t *write_osd_set,
-    uint64_t chunk_size, uint32_t bitmap_size);
+    uint64_t chunk_size, uint32_t bitmap_size, int zero_missing = 0);
 
 void calc_rmw_parity_xor(osd_rmw_stripe_t *stripes, int pg_size, osd_num_t *read_osd_set, osd_num_t *write_osd_set,
     uint32_t chunk_size, uint32_t bitmap_size);

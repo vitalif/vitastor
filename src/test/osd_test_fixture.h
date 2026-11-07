@@ -37,6 +37,15 @@ public:
         return op;
     }
 
+    // Local bitmap reads go through read_bitmap() synchronously; record them
+    // so tests can assert which chain elements were asked
+    std::vector<object_id> read_bitmap_calls;
+    int read_bitmap(object_id oid, uint64_t target_version, void *bitmap, uint64_t *result_version) override
+    {
+        read_bitmap_calls.push_back(oid);
+        return -ENOENT;
+    }
+
     // Pop the first queued op with the given opcode. Aborts if none.
     blockstore_op_t *take(int opcode, bool expect_exist = true)
     {
@@ -79,6 +88,8 @@ struct osd_test_fixture_t
     etcd_state_client_mock_t *st_cli = nullptr; // owned by osd_t after start()
     osd_t *osd = nullptr;
     capturing_bs_t *bs = nullptr;
+    // Simulated peers advertise tombstone support unless tests disable it
+    bool peer_tombstones = true;
 
     osd_test_fixture_t()
     {
@@ -207,6 +218,9 @@ struct osd_test_fixture_t
         cl->osd_num = osd_num;
         cl->peer_fd = -1;
         cl->peer_state = PEER_CONNECTED;
+        // Model peers run the v2 store by default; peer_tombstones=false
+        // simulates legacy (v1 / pre-tombstone) peers
+        cl->enable_tombstones = peer_tombstones;
         msgr->osd_peers[osd_num] = cl;
         msgr->clients[cl->client_id] = cl;
         msgr->wanted_peers.erase(osd_num);
@@ -289,19 +303,22 @@ struct osd_test_fixture_t
     // Complete the self LIST of the peering round with the given object list. The
     // peering callback frees the bs_op it was given, so pop it and only invoke the
     // callback - the real blockstore owns and frees ops on completion
-    void reply_local_list(const std::vector<obj_ver_id> & objects, uint64_t stable_count)
+    void reply_local_list(const std::vector<obj_ver_id> & objects, uint64_t stable_count,
+        uint64_t tombstone_count = 0)
     {
         auto *op = bs->take(BS_OP_LIST);
         op->buf = (uint8_t*)build_list_buf(objects);
         op->retval = (int)objects.size();
         op->version = stable_count;
+        op->tombstone_count = tombstone_count;
         std::function<void(blockstore_op_t*)>(op->callback)(op);
     }
 
     // Pop the OSD_OP_SEC_LIST sent to `osd_num` and reply with the given
     // object list. Same ownership rules as reply_local_list.
     void reply_peer_list(osd_num_t osd_num,
-        const std::vector<obj_ver_id> & objects, uint64_t stable_count)
+        const std::vector<obj_ver_id> & objects, uint64_t stable_count,
+        uint64_t tombstone_count = 0)
     {
         auto *cl = osd->msgr.osd_peers.at(osd_num);
         osd_op_t *op = nullptr;
@@ -320,6 +337,7 @@ struct osd_test_fixture_t
         op->reply.hdr.opcode = op->req.hdr.opcode;
         op->reply.hdr.retval = (int64_t)objects.size();
         op->reply.sec_list.stable_count = stable_count;
+        op->reply.sec_list.tombstone_count = tombstone_count;
         op->buf = build_list_buf(objects);
         std::function<void(osd_op_t*)>(op->callback)(op);
     }
@@ -356,6 +374,14 @@ struct osd_test_fixture_t
         osd->repeer_pgs(osd_num);
     }
 
+    // Resolve an object's pg_osd_set_state_t exactly the way the OSD does
+    pg_osd_set_state_t *get_object_state(pg_t & pg, object_id oid)
+    {
+        pg_osd_set_state_t *state = NULL;
+        osd->get_object_osd_set(pg, oid, &state);
+        return state;
+    }
+
     // peer_take, but NULL instead of abort when the op (or the peer) isn't there
     osd_op_t *peer_take_opt(osd_num_t osd_num, uint64_t opcode)
     {
@@ -389,8 +415,21 @@ struct osd_test_fixture_t
 
     // Submit an op to the OSD's primary state machine. Wrapper because
     // osd_t::exec_op is private — tests aren't friends, the fixture is.
+    // A stopping OSD throws received ops away (the real messenger wouldn't
+    // have accepted them: the socket is gone) - mirror the messenger's cancel
+    // path and complete the op with -EPIPE instead of silently losing it
     void exec(osd_op_t *op)
     {
+        if (!osd || osd->stopping)
+        {
+            op->reply.hdr.magic = SECONDARY_OSD_REPLY_MAGIC;
+            op->reply.hdr.id = op->req.hdr.id;
+            op->reply.hdr.opcode = op->req.hdr.opcode;
+            op->reply.hdr.retval = -EPIPE;
+            if (op->callback)
+                op->callback(op);
+            return;
+        }
         osd->exec_op(op);
     }
 

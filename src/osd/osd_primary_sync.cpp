@@ -46,6 +46,10 @@ resume_1:
 resume_2:
     op_data->errcode = 0;
     op_data->errors = 0;
+    // Floors armed up to this point cover journal entries written before this
+    // sync, so a successful sync makes them durable on every holder and they
+    // can be dropped at the end (see resume_6)
+    op_data->del_seq_snapshot = this->sync_del_seq;
     if (cur_op->client_id)
     {
         auto it = msgr.clients.find(cur_op->client_id);
@@ -249,47 +253,99 @@ resume_6:
             }
         }
     }
-    else if (op_data->copies_to_delete)
+    else
     {
-        // Actually delete copies which we wanted to delete
-        submit_primary_del_batch(cur_op, op_data->copies_to_delete, op_data->copies_to_delete_count);
-resume_7:
-        if (op_data->n_subops > 0)
+        // Deletes floored before the sync start are now durable everywhere
         {
-            op_data->st = 7;
-            return;
-        }
-resume_8:
-        if (op_data->errors > 0)
-        {
-            goto resume_6;
-        }
-        {
-            uint64_t *pg_del_counts = (uint64_t*)((uint8_t*)op_data->dirty_pgs + (sizeof(pool_pg_num_t))*op_data->dirty_pg_count);
+            // One watermark covers the whole OSD
+            if (op_data->del_seq_snapshot > sync_del_done)
+            {
+                sync_del_done = op_data->del_seq_snapshot;
+            }
+            bool ready = false;
             for (int i = 0; i < op_data->dirty_pg_count; i++)
             {
                 if (op_data->dirty_pgs[i].pg_num == 0)
-                    continue;
-                // Protected by inflight++
-                auto & pg = pgs.at(op_data->dirty_pgs[i]);
-                auto n = pg_del_counts[i];
-                assert(copies_to_delete_after_sync_count >= n);
-                copies_to_delete_after_sync_count -= n;
-                pg.copies_to_delete_after_sync.erase(pg.copies_to_delete_after_sync.begin(), pg.copies_to_delete_after_sync.begin()+n);
-                if (!pg.misplaced_objects.size() && !pg.copies_to_delete_after_sync.size() && (pg.state & PG_HAS_MISPLACED))
                 {
-                    pg.state = pg.state & ~PG_HAS_MISPLACED;
-                    report_pg_state(pg);
+                    continue;
+                }
+                auto pg_it = pgs.find(op_data->dirty_pgs[i]);
+                if (pg_it == pgs.end())
+                {
+                    continue;
+                }
+                for (auto dv = pg_it->second.del_version.begin(); dv != pg_it->second.del_version.end(); )
+                {
+                    if (dv->second.seq <= op_data->del_seq_snapshot)
+                    {
+                        dv = pg_it->second.del_version.erase(dv);
+                    }
+                    else
+                    {
+                        dv++;
+                    }
+                }
+                // Parked PGs are always dirty, so a tag under the watermark
+                // means its erasure was fsynced and phase 2 may run
+                for (auto & tag : pg_it->second.unsynced_deletes)
+                {
+                    if (tag.second <= sync_del_done)
+                    {
+                        ready = true;
+                        break;
+                    }
                 }
             }
-        }
-        if (immediate_commit == IMMEDIATE_NONE)
-        {
-            // Mark OSDs as dirty because deletions have to be synced too!
-            for (int i = 0; i < op_data->copies_to_delete_count; i++)
+            if (ready)
             {
-                auto & chunk = op_data->copies_to_delete[i];
-                this->dirty_osds.insert(chunk.osd_num);
+                // Re-scan from the start: the cursor may sit past the covered oids
+                recovery_last_pg = {};
+                recovery_last_oid = {};
+                ringloop->set_immediate([this]() { continue_recovery(); });
+            }
+        }
+        if (op_data->copies_to_delete)
+        {
+            // Actually delete copies which we wanted to delete
+            submit_primary_del_batch(cur_op, op_data->copies_to_delete, op_data->copies_to_delete_count);
+resume_7:
+            if (op_data->n_subops > 0)
+            {
+                op_data->st = 7;
+                return;
+            }
+resume_8:
+            if (op_data->errors > 0)
+            {
+                goto resume_6;
+            }
+            {
+                uint64_t *pg_del_counts = (uint64_t*)((uint8_t*)op_data->dirty_pgs + (sizeof(pool_pg_num_t))*op_data->dirty_pg_count);
+                for (int i = 0; i < op_data->dirty_pg_count; i++)
+                {
+                    if (op_data->dirty_pgs[i].pg_num == 0)
+                        continue;
+                    // Protected by inflight++
+                    auto & pg = pgs.at(op_data->dirty_pgs[i]);
+                    auto n = pg_del_counts[i];
+                    assert(copies_to_delete_after_sync_count >= n);
+                    copies_to_delete_after_sync_count -= n;
+                    pg.copies_to_delete_after_sync.erase(pg.copies_to_delete_after_sync.begin(), pg.copies_to_delete_after_sync.begin()+n);
+                    if (!pg.misplaced_objects.size() && !pg.copies_to_delete_after_sync.size() && (pg.state & PG_HAS_MISPLACED))
+                    {
+                        pg.state = pg.state & ~PG_HAS_MISPLACED;
+                        report_pg_state(pg);
+                    }
+                }
+            }
+            if (immediate_commit == IMMEDIATE_NONE)
+            {
+                // Mark OSDs as dirty because deletions have to be synced too!
+                for (int i = 0; i < op_data->copies_to_delete_count; i++)
+                {
+                    auto & chunk = op_data->copies_to_delete[i];
+                    this->dirty_osds.insert(chunk.osd_num);
+                }
             }
         }
     }

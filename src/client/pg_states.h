@@ -28,6 +28,7 @@
 #define PG_HAS_INCONSISTENT (1<<14)
 #define PG_LEFT_ON_DEAD (1<<15)
 #define PG_SCRUBBING (1<<16)
+#define PG_HAS_TOMB (1<<17)
 
 // Lower bits that represent object role (EC 0/1/2... or always 0 with replication)
 // 12 bits is a safe default that doesn't depend on pg_stripe_size or pg_block_size
@@ -42,6 +43,8 @@
 // OBJ_INCONSISTENT is when its replicas don't match, but it's unclear which one is correct
 // OBJ_INCONSISTENT may be set with CORRUPTED, but never with other states
 #define OBJ_INCONSISTENT 0x20
+// OBJ_TOMB is an object marked as deleted with a tombstone in the target version
+#define OBJ_TOMB 0x40
 #define OBJ_NEEDS_STABLE 0x10000
 #define OBJ_NEEDS_ROLLBACK 0x20000
 

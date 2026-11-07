@@ -296,7 +296,7 @@ public:
     heap_entry_t *read_entry(object_id oid);
     // true if a read of the chain would return ENOENT: the head is a DELETE entry
     // or all entries are cut off by a ROLLBACK to version 0
-    bool is_absent(heap_entry_t *obj);
+    bool is_absent(heap_entry_t *obj, bool wipe_only = false);
     // unlock an entry
     bool unlock_entry(object_id oid);
     // set or verify checksums in a write request
@@ -334,6 +334,9 @@ public:
     // forget an object
     // return error code
     int add_delete(heap_entry_t *obj, uint32_t *modified_block);
+    // write a versioned tombstone, obj may be NULL
+    // return error code
+    int add_tombstone(object_id oid, heap_entry_t *obj, uint64_t version, uint32_t *modified_block);
     // get the next object to compact
     // guaranteed to return objects in min lsn order
     // returns 0 if OK, ENOENT if nothing to compact
@@ -345,8 +348,9 @@ public:
     // iterate all objects
     void iterate_objects(std::function<void(heap_entry_t*, uint32_t block_num)> cb);
     // retrieve object listing from a PG
+    // result layout is [stable][unstable][tombstones], tombstone_count is the tail length
     int list_objects(uint32_t pg_num, object_id min_oid, object_id max_oid,
-        obj_ver_id **result_list, size_t *stable_count, size_t *unstable_count);
+        obj_ver_id **result_list, size_t *stable_count, size_t *unstable_count, size_t *tombstone_count);
 
     // inflight write tracking
     void start_block_write(uint32_t block_num);

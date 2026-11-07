@@ -18,7 +18,8 @@ void osd_t::secondary_op_callback(osd_op_t *op)
     {
         op->reply.sec_rw.version = op->bs_op->version;
     }
-    else if (op->req.hdr.opcode == OSD_OP_SEC_DELETE)
+    else if (op->req.hdr.opcode == OSD_OP_SEC_DELETE ||
+        op->req.hdr.opcode == OSD_OP_SEC_TOMBSTONE)
     {
         op->reply.sec_del.version = op->bs_op->version;
     }
@@ -40,6 +41,7 @@ void osd_t::secondary_op_callback(osd_op_t *op)
             op->iov.push_back(op->buf, op->bs_op->retval * sizeof(obj_ver_id));
         }
         op->reply.sec_list.stable_count = op->bs_op->version;
+        op->reply.sec_list.tombstone_count = op->bs_op->tombstone_count;
     }
     int retval = op->bs_op->retval;
     delete op->bs_op;
@@ -170,8 +172,9 @@ void osd_t::exec_secondary_real(osd_op_t *cur_op)
         : (cur_op->req.hdr.opcode == OSD_OP_SEC_STABILIZE ? BS_OP_STABLE
         : (cur_op->req.hdr.opcode == OSD_OP_SEC_ROLLBACK ? BS_OP_ROLLBACK
         : (cur_op->req.hdr.opcode == OSD_OP_SEC_DELETE ? BS_OP_DELETE
+        : (cur_op->req.hdr.opcode == OSD_OP_SEC_TOMBSTONE ? BS_OP_TOMBSTONE
         : (cur_op->req.hdr.opcode == OSD_OP_SEC_LIST ? BS_OP_LIST
-        : -1))))))));
+        : -1)))))))));
     if (cur_op->req.hdr.opcode == OSD_OP_SEC_READ ||
         cur_op->req.hdr.opcode == OSD_OP_SEC_WRITE ||
         cur_op->req.hdr.opcode == OSD_OP_SEC_WRITE_STABLE)
@@ -205,7 +208,8 @@ void osd_t::exec_secondary_real(osd_op_t *cur_op)
         cur_op->bs_op->retval = cur_op->bs_op->len;
 #endif
     }
-    else if (cur_op->req.hdr.opcode == OSD_OP_SEC_DELETE)
+    else if (cur_op->req.hdr.opcode == OSD_OP_SEC_DELETE ||
+        cur_op->req.hdr.opcode == OSD_OP_SEC_TOMBSTONE)
     {
         if (!sec_check_pg_lock(cl->in_osd_num, cur_op->req.sec_del.oid, cur_op->req.sec_del.flags))
         {
@@ -296,6 +300,10 @@ void osd_t::exec_sec_read_bmp(osd_op_t *cur_op)
                 finish_op(cur_op, -EPIPE);
                 return;
             }
+            // An absent chain (never written, swept or under a tombstone) has no
+            // dirty ranges: answer an empty bitmap. Zero the slot first - read_bitmap
+            // leaves it untouched when it answers ENOENT/ENODATA
+            memset(cur_buf, 0, 8 + clean_entry_bitmap_size);
             bs->read_bitmap(ov[i].oid, ov[i].version, (uint8_t*)cur_buf + sizeof(uint64_t), (uint64_t*)cur_buf);
             cur_buf = (uint8_t*)cur_buf + (8 + clean_entry_bitmap_size);
         }
@@ -377,7 +385,7 @@ void osd_t::exec_show_config(osd_op_t *cur_op)
     {
         cl->check_sequencing = true;
     }
-    auto features = json11::Json::object{ { "pg_locks", true } };
+    auto features = json11::Json::object{ { "pg_locks", true }, { "tombstones", bs->supports_tombstones() } };
     if (msgr.use_proto_checksums)
     {
         auto peer_csums = req_json["features"]["proto_checksums"].uint64_value();

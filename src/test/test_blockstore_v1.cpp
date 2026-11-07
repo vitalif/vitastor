@@ -3127,6 +3127,24 @@ static void test_small_write_waits_for_its_own_big_write()
     free(buf);
 }
 
+// Tombstones are a heap-store (meta_format 3) feature, the v1 store must refuse them
+static void test_tombstone_unsupported()
+{
+    printf("\n-- test_tombstone_unsupported\n");
+    bs_test_t test;
+    test.default_cfg();
+    test.init();
+    blockstore_op_t op;
+    op.opcode = BS_OP_TOMBSTONE;
+    op.oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    op.version = 1;
+    op.offset = 0;
+    op.len = 0;
+    op.buf = NULL;
+    test.exec_op(&op);
+    assert(op.retval == -EOPNOTSUPP);
+}
+
 int main(int narg, char *args[])
 {
     test_preserve_corruption();
@@ -3165,5 +3183,6 @@ int main(int narg, char *args[])
     test_sync_waits_for_delete_taking_over_unsynced();
     test_zero_write_over_rollback_to_zero();
     test_small_write_waits_for_its_own_big_write();
+    test_tombstone_unsupported();
     return 0;
 }

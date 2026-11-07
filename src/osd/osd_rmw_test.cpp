@@ -36,6 +36,7 @@ void test_ec_find_good_multi_chunks();
 void test_ec_find_good_42_no_good();
 void test_ec_partial_write_no_parity_preserves_bitmap();
 void test_c_n_k();
+void test23_zero_missing();
 
 int main(int narg, char *args[])
 {
@@ -86,6 +87,8 @@ int main(int narg, char *args[])
     test_ec_partial_write_no_parity_preserves_bitmap();
     // Test 22
     test_c_n_k();
+    // Test 23
+    test23_zero_missing();
     // End
     printf("all ok\n");
     return 0;
@@ -1552,4 +1555,37 @@ void test_c_n_k()
 {
     assert(c_n_k(25, 5) == 53130);
     assert(c_n_k(100, 20) == UINT64_MAX);
+}
+
+/***
+
+23. calc_rmw with zero_missing: EC(5,3), role 0 partial write,
+    osd_set=[1,0,0,4,0] - roles 1,2,4 hold nothing under the head.
+    The default must refuse (incomplete); zero_missing=1 must plan the
+    write: absent rows get read ranges and buffers (the caller zeroes them)
+    and stay non-missing - they are valid zero fragments, not lost data.
+
+***/
+
+void test23_zero_missing()
+{
+    osd_num_t osd_set[5] = { 1, 0, 0, 4, 0 };
+    osd_rmw_stripe_t stripes[5] = {};
+    void *write_buf = malloc_or_die(4096);
+    split_stripes(3, 64*1024, 4096, 4096, stripes);
+    void *rmw_buf = calc_rmw(write_buf, stripes, osd_set, 5, 3, 2, osd_set, 64*1024, 0);
+    assert(!rmw_buf);
+    memset(stripes, 0, sizeof(stripes));
+    split_stripes(3, 64*1024, 4096, 4096, stripes);
+    rmw_buf = calc_rmw(write_buf, stripes, osd_set, 5, 3, 2, osd_set, 64*1024, 0, 1);
+    assert(rmw_buf);
+    for (int role = 1; role <= 2; role++)
+    {
+        assert(stripes[role].read_start <= 4096 && stripes[role].read_end >= 8192);
+        assert(stripes[role].read_buf);
+        assert(!stripes[role].missing);
+    }
+    assert(!stripes[4].missing);
+    free(rmw_buf);
+    free(write_buf);
 }

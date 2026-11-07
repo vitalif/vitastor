@@ -96,6 +96,16 @@ add_dependencies(build_tests test_blockstore_chaos)
 target_link_libraries(test_blockstore_chaos vitastor_blk vitastor_common)
 add_test(NAME test_blockstore_chaos COMMAND test_blockstore_chaos)
 
+# test_peering_tombstone
+add_executable(test_peering_tombstone
+	EXCLUDE_FROM_ALL
+	test_peering_tombstone.cpp
+	../osd/osd_peering_pg.cpp
+)
+target_link_libraries(test_peering_tombstone util)
+add_dependencies(build_tests test_peering_tombstone)
+add_test(NAME test_peering_tombstone COMMAND test_peering_tombstone)
+
 # test_atomic
 add_executable(test_atomic test_atomic.cpp)
 target_link_libraries(test_atomic util)

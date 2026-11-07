@@ -144,11 +144,13 @@ void osd_t::reset_pg(pg_t & pg)
     incomplete_objects -= pg.incomplete_objects.size();
     misplaced_objects -= pg.misplaced_objects.size();
     degraded_objects -= pg.degraded_objects.size();
+    tombstone_objects -= pg.tomb_objects.size();
     pg.corrupted_count = 0;
     pg.inconsistent_objects.clear();
     pg.incomplete_objects.clear();
     pg.misplaced_objects.clear();
     pg.degraded_objects.clear();
+    pg.tomb_objects.clear();
     pg.flush_actions.clear();
     pg.ver_override.clear();
     pg.recovery_retry_us = pg.recovery_backoff_us = 0;
@@ -357,6 +359,22 @@ bool osd_t::continue_pg_peering(pg_t & pg)
     {
         auto history_size = pg.target_history.size();
         pg.calc_object_states(log_level);
+        // Two-phase delete needs tombstone support in stores of all PG members
+        pg.enable_tombstones = (pg.state & PG_ACTIVE) && bs->supports_tombstones();
+        if (pg.enable_tombstones)
+        {
+            for (auto peer_osd: pg.cur_peers)
+            {
+                if (peer_osd == osd_num)
+                    continue;
+                auto peer_it = msgr.osd_peers.find(peer_osd);
+                if (peer_it == msgr.osd_peers.end() || !peer_it->second->enable_tombstones)
+                {
+                    pg.enable_tombstones = false;
+                    break;
+                }
+            }
+        }
         if (pg.target_history.size() != history_size)
         {
             // Reported with the epoch before the first write or flush. Like there: otherwise
@@ -370,15 +388,17 @@ bool osd_t::continue_pg_peering(pg_t & pg)
         misplaced_objects += pg.misplaced_objects.size();
         // FIXME: degraded objects may currently include misplaced, too! Report them separately?
         degraded_objects += pg.degraded_objects.size();
+        tombstone_objects += pg.tomb_objects.size();
         if (pg.state & PG_HAS_UNCLEAN)
             this->peering_state = peering_state | OSD_FLUSHING_PGS;
-        else if (pg.state & (PG_HAS_DEGRADED | PG_HAS_MISPLACED))
+        else if (pg.state & (PG_HAS_DEGRADED | PG_HAS_MISPLACED | PG_HAS_TOMB))
         {
+            // A clean tomb-only PG is also pending recovery (tombstone deletion)
             this->peering_state = peering_state | OSD_RECOVERING;
             if (pg.state & PG_HAS_DEGRADED)
             {
                 // Restart recovery from degraded objects
-                this->recovery_last_degraded = true;
+                this->recovery_pick = 0;
                 this->recovery_last_pg = {};
                 this->recovery_last_oid = {};
             }
@@ -564,13 +584,14 @@ void osd_t::submit_list_subop(osd_num_t role_osd, pg_peering_state_t *ps)
             }
             add_bs_subop_stats(op);
             printf(
-                "[PG %u/%u] Got object list from OSD %ju (local): %jd object versions (%ju of them stable)\n",
-                ps->pool_id, ps->pg_num, role_osd, bs_op->retval, bs_op->version
+                "[PG %u/%u] Got object list from OSD %ju (local): %jd object versions (%ju of them stable, %ju tombstones)\n",
+                ps->pool_id, ps->pg_num, role_osd, bs_op->retval, bs_op->version, bs_op->tombstone_count
             );
             ps->list_results[role_osd] = {
                 .buf = (obj_ver_id*)op->bs_op->buf,
                 .total_count = (uint64_t)op->bs_op->retval,
                 .stable_count = op->bs_op->version,
+                .tombstone_count = op->bs_op->tombstone_count,
             };
             ps->list_ops.erase(role_osd);
             delete op->bs_op;
@@ -620,13 +641,15 @@ void osd_t::submit_list_subop(osd_num_t role_osd, pg_peering_state_t *ps)
                 return;
             }
             printf(
-                "[PG %u/%u] Got object list from OSD %ju: %jd object versions (%ju of them stable)\n",
-                ps->pool_id, ps->pg_num, role_osd, op->reply.hdr.retval, op->reply.sec_list.stable_count
+                "[PG %u/%u] Got object list from OSD %ju: %jd object versions (%ju of them stable, %ju tombstones)\n",
+                ps->pool_id, ps->pg_num, role_osd, op->reply.hdr.retval, op->reply.sec_list.stable_count,
+                op->reply.sec_list.tombstone_count
             );
             ps->list_results[role_osd] = {
                 .buf = (obj_ver_id*)op->buf,
                 .total_count = (uint64_t)op->reply.hdr.retval,
                 .stable_count = op->reply.sec_list.stable_count,
+                .tombstone_count = op->reply.sec_list.tombstone_count,
             };
             // set op->buf to NULL so it doesn't get freed
             op->buf = NULL;

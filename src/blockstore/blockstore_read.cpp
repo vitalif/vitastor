@@ -98,8 +98,12 @@ undo_wait:
     {
         // May happen if there are entries but all of them are > requested version
         heap->unlock_entry(op->oid);
-        op->version = 0;
-        op->retval = -ENOENT;
+        // A versioned tombstone is the head of the chain: its absence is RECORDED,
+        // answered as -ENODATA with the recorded version - distinct from -ENOENT
+        // ("never existed"), no data and no bitmap, recreations land above it
+        bool tomb_head = obj->type() == BS_HEAP_DELETE && obj->version != 0;
+        op->version = tomb_head ? obj->version : 0;
+        op->retval = tomb_head ? -ENODATA : -ENOENT;
         FINISH_OP(op);
         return 2;
     }
@@ -459,7 +463,12 @@ bool blockstore_impl_t::verify_read_checksums(blockstore_op_t *op)
 
 int blockstore_impl_t::read_bitmap(object_id oid, uint64_t target_version, void *bitmap, uint64_t *result_version)
 {
+    if (result_version)
+    {
+        *result_version = 0;
+    }
     heap_entry_t *obj = heap->read_entry(oid);
+    int res = -ENOENT;
     if (obj)
     {
         bool found = false;
@@ -467,15 +476,21 @@ int blockstore_impl_t::read_bitmap(object_id oid, uint64_t target_version, void 
         {
             if (target_version >= wr->version)
             {
-                if (wr->type() == BS_HEAP_DELETE)
-                {
-                    return false;
-                }
-                found = true;
                 if (result_version)
                 {
                     *result_version = wr->version;
                 }
+                if (wr->type() == BS_HEAP_DELETE)
+                {
+                    // Same rule as data reads: a tombstone (versioned delete) answers
+                    // -ENODATA with the recorded version, bare absence -ENOENT
+                    if (wr->version != 0)
+                    {
+                        res = -ENODATA;
+                    }
+                    return false;
+                }
+                found = true;
                 if (bitmap)
                 {
                     memcpy(bitmap, wr->get_ext_bitmap(heap), dsk.clean_entry_bitmap_size);
@@ -489,13 +504,9 @@ int blockstore_impl_t::read_bitmap(object_id oid, uint64_t target_version, void 
             return 0;
         }
     }
-    if (result_version)
-    {
-        *result_version = 0;
-    }
     if (bitmap)
     {
         memset(bitmap, 0, dsk.clean_entry_bitmap_size);
     }
-    return -ENOENT;
+    return res;
 }

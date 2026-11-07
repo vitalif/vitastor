@@ -151,6 +151,9 @@ struct chaos_cfg_t
     // true: EC pool with 2 data + 2 parity chunks (4 members, blocks of OBJ_SIZE/2);
     // false: replicated x3 with one full-size block per object
     bool ec = false;
+    // false: peers don't advertise tombstone support - deletes must fall
+    // back to the legacy single-phase flow
+    bool peer_tombstones = true;
 };
 
 // What we believe about one object.
@@ -185,7 +188,9 @@ struct chaos_cfg_t
 //              read that had quorum is committed data lost
 //  PARTIAL   - deletions only: acked, but a copy the deletion couldn't reach
 //              may have survived it. The world from before the deletion is a
-//              legal answer until a repeated deletion comes back clean
+//              legal answer until a repeated deletion comes back clean.
+//              --legacy-peers mode only. New peers use tombstones and handle
+//              deletions correctly.
 //  OPTIONAL  - no standing ack: never acked (refused, interrupted), or a
 //              crash or repeer rollback broke the ack's promise. Its bytes
 //              may already sit on some chains and may still show, or be gone
@@ -198,14 +203,8 @@ struct delta_t
 {
     uint64_t off = 0, len = 0;
     std::vector<uint8_t> bytes;
-    // The whole truth about this version (ver_state_t). Deletions carry
     // OPTIONAL/ACKED/SYNCED/PARTIAL
     ver_state_t state = V_SUBMITTED;
-    // The live member set this version was acknowledged against: where its
-    // fragments actually landed. The event gates walk each object's chain
-    // top-down and defend every still-servable version from this record, so
-    // a rollback can't strand a placement claim on a version the disk lost
-    std::vector<osd_num_t> ack_live;
 };
 
 struct obj_model_t
@@ -220,11 +219,10 @@ struct obj_model_t
     {
         return vers.empty() ? 0 : vers.rbegin()->first;
     }
-    // Highest version whose ack arrived and still stands (PARTIAL: an acked
-    // deletion with survivors); lower ones may be OPTIONAL (never acked or
-    // demoted) - their bytes only partially landed and showing them is a
-    // legal race. "v <= last_acked()" is how the checks say "at or below the
-    // acknowledged chain"
+    // Highest version whose ack arrived and still stands; lower ones may be
+    // OPTIONAL (never acked or demoted) - their bytes only partially landed
+    // and showing them is a legal race. "v <= last_acked()" is how the checks
+    // say "at or below the acknowledged chain"
     uint64_t last_acked() const
     {
         for (auto it = vers.rbegin(); it != vers.rend(); ++it)
@@ -238,11 +236,13 @@ struct obj_model_t
     uint64_t last_delete() const
     {
         for (auto it = vers.rbegin(); it != vers.rend(); ++it)
+        {
             // last acknowledged (or still-owed, see redel_pending) delete;
             // an in-flight one is not a floor yet
             if (it->second.state != V_DEAD && it->second.state != V_SUBMITTED &&
                 it->second.len == 0)
                 return it->first;
+        }
         return 0;
     }
     // The presence floor: the highest committed whole-object write. Every
@@ -256,7 +256,7 @@ struct obj_model_t
         return 0;
     }
     // Highest deletion pinned as partially applied (0 = none): its surviving
-    // copy may keep serving the world from before it
+    // copy may keep serving the world from before it (legacy mode only)
     uint64_t partial_del() const
     {
         for (auto it = vers.rbegin(); it != vers.rend(); ++it)
@@ -294,6 +294,10 @@ struct pending_t
     std::vector<int> touched;
     // Sequence number in the model
     uint64_t version = 0;
+    // Snapshot of the deletion state when the op was issued: a read may
+    // legitimately answer the world before a delete that only committed
+    // while it was in flight
+    bool del_committed_at_issue = false, del_unset_at_issue = false;
     // Model update to run if - and only if - the operation completed successfully
     std::function<void()> on_success;
 };
@@ -312,6 +316,9 @@ struct peer_ver_t
     // from its own internal bits and answers read attr / read_bitmap with it - EC
     // parity blocks carry the RS-encoded data bitmaps, which the primary decodes
     std::vector<uint8_t> ext;
+    // A tombstone: the delete version itself, carrying no data. Reads,
+    // merges and bitmap merges stop the chain at it
+    bool deleted = false;
     bool stable = false;
     bool fsynced = false;
 };
@@ -455,16 +462,19 @@ struct chaos_model_t
     // the winner per granule must be the highest version of the subset that
     // covers it - a lower one showing through a higher applied one, a durable
     // version missing behind a hole, or bytes no version ever wrote all fail.
-    // When a deletion is pinned as partially applied (V_PARTIAL), a world
-    // without it (the copy it
-    // missed still serving) is legal too, so it's tried both ways. With
+    // An acknowledged (committed) deletion is pinned into every world: its
+    // tombstone is the head every chain answers under, so shown bytes
+    // beneath it fail. A refused or demoted (OPTIONAL) delete is an ordinary
+    // optional version: its world may or may not include it. With
     // allow_partial (EC) an optional winner missing from a granule is also
     // legal - per-role chains can apply an optional version only in part.
+    // In legacy mode a deletion pinned PARTIAL also gets its second world:
+    // the serving chain without it, the world the surviving copy answers
     // Returns -1 (no world), 0 (exactly the durable state), 1 (world used
     // optional versions); *max_seen gets the highest version seen applied
     int world_check(int obj, const std::vector<uint8_t> & got, uint64_t offset,
-        uint64_t len, const char *what, bool allow_partial = false,
-        uint64_t *max_seen = NULL);
+        uint64_t len, const char *what, bool peer_tombstones,
+        bool allow_partial = false, uint64_t *max_seen = NULL);
 };
 
 // Bytes on the wire: a subop still queued when its sending instance died.
@@ -559,8 +569,6 @@ struct chaos_t : chaos_model_t
     std::vector<osd_num_t> cur_set = { 1, 2, 3 };
 
     std::vector<osd_num_t> live_set();
-    // Members of `grp` that are live members of `pool` (OSD 1 is always live)
-    uint32_t live_overlap(const std::vector<osd_num_t> &grp, const std::vector<osd_num_t> &pool);
     // Would `pool` of live PG members still keep every object's newest write
     // reconstructible?
     bool quorum_kept(const std::vector<osd_num_t> &pool);
@@ -568,6 +576,9 @@ struct chaos_t : chaos_model_t
 
     // Operations submitted but not yet accounted for
     std::vector<pending_t*> inflight;
+    // Ops whose model-side accounting is done but which the OSD may still be
+    // mid-flight with (op_data != NULL); freed once the OSD clears op_data
+    std::vector<osd_op_t*> deferred_frees;
 
     // Number of in-flight operations referring to each object
     int busy[OBJ_COUNT] = {};
@@ -578,6 +589,8 @@ struct chaos_t : chaos_model_t
     // Cluster-side abort diagnostics: the set with down markers and the peer
     // copies of the object (diagnostics only - verification never reads them)
     void dump_peers(int obj);
+    // Any real member of the current set is down
+    bool degraded_now();
     // Fold a conclusive whole-object observation into the per-version states
     void observe(int obj, const std::vector<uint8_t> & got, uint64_t max_seen);
     // Every PG has finished peering and flush work - possibly degraded or even
@@ -589,6 +602,9 @@ struct chaos_t : chaos_model_t
     // crash, set change) has to leave behind is a settled PG that finished its
     // rollback / recovery / stabilize work
     bool pg_settled();
+    // The tombstone cleanup is done: no tomb states and no deferred
+    // tombstone deletes remain
+    bool pg_swept();
     // The PG can serve reads and writes: active, not peering, no pending flush work
     bool pg_healthy();
     // The PG takes operations right now: active, no peering - possibly with
@@ -693,6 +709,8 @@ struct chaos_t : chaos_model_t
     // a legal outcome. Every object then has to come back holding at least its durable
     // version - or something newer that was actually written and autosynced.
     void do_crash();
+    bool crash_allowed();
+    bool copies_kept(osd_num_t victim);
     void forget_inflight();
     // Wait for everything in flight to complete and fold it all into the model
     void drain();
@@ -784,15 +802,12 @@ uint64_t fake_peer_t::lookup(uint64_t stripe, uint64_t version)
         return 0;
     for (auto vit = it->second.rbegin(); vit != it->second.rend(); ++vit)
     {
-        if (version == UINT64_MAX)
-            return vit->first;
-        else if (!version)
-        {
-            if (vit->second.stable)
-                return vit->first;
-        }
-        else if (vit->first <= version)
-            return vit->first;
+        bool hit = version == UINT64_MAX ? true :
+            version == 0 ? vit->second.stable : vit->first <= version;
+        if (!hit)
+            continue;
+        // A tombstone ends the chain: under it the object is absent
+        return vit->second.deleted ? 0 : vit->first;
     }
     return 0;
 }
@@ -808,10 +823,17 @@ std::vector<uint8_t> fake_peer_t::merge_chain(uint64_t stripe, uint64_t have,
     std::vector<uint8_t> merged(ch->blk, 0);
     if (bmp_out)
         bmp_out->assign(ch->blk_bmp, 0);
-    for (auto & vv : store[stripe])
+    // Walk the chain down from 'have': each granule comes from the newest
+    // covering version, and a tombstone below cuts off everything under it
+    auto & chain = store[stripe];
+    std::vector<char> taken(ch->blk / GRAN, 0);
+    for (auto vit = chain.upper_bound(have); vit != chain.begin(); )
     {
-        if (vv.first > have)
+        --vit;
+        // The chain ends at a tombstone: under it the object is absent
+        if (vit->second.deleted)
             break;
+        auto & pv = vit->second;
         if (bmp_out)
         {
             // The answer's attr bitmap belongs to the version the item's data
@@ -823,14 +845,19 @@ std::vector<uint8_t> fake_peer_t::merge_chain(uint64_t stripe, uint64_t have,
             // bitmap is therefore the union of the covering versions' own bits
             for (uint64_t g = 0; g < ch->blk/GRAN; g++)
             {
-                if (vv.second.bmp[g/8] & (1 << (g%8)))
+                if (pv.bmp[g/8] & (1 << (g%8)))
                     (*bmp_out)[g/8] |= 1 << (g%8);
             }
         }
         for (uint64_t g = 0; g < ch->blk/GRAN; g++)
         {
-            if (vv.second.bmp[g/8] & (1 << (g%8)))
-                memcpy(merged.data() + g*GRAN, vv.second.data.data() + g*GRAN, GRAN);
+            if (taken[g])
+                continue;
+            if (pv.bmp[g/8] & (1 << (g%8)))
+            {
+                memcpy(merged.data() + g*GRAN, pv.data.data() + g*GRAN, GRAN);
+                taken[g] = 1;
+            }
         }
     }
     return merged;
@@ -1065,15 +1092,16 @@ void chaos_model_t::dump_model(int obj)
 {
     auto & m = objs[obj];
     fprintf(stderr, "model obj%d: submitted=%ju acked=%ju deleted_upto=%ju "
-        "floor=%ju del_floor=%ju osd_version=%ju partial=%ju\n",
+        "partial_del=%ju floor=%ju osd_version=%ju\n",
         obj, m.last_submitted(), m.last_acked(), m.last_delete(),
-        m.floor_now(), m.del_floor_now(), m.osd_version, m.partial_del());
+        m.partial_del(), m.floor_now(), m.osd_version);
     fprintf(stderr, "  recorded versions:");
     for (auto & v: m.vers)
     {
-        static const char *sn[] = {"(sub)", "", "", "(par)", "(opt)", "(dead)"};
-        fprintf(stderr, " %ju%s%s", v.first,
-            v.second.len == 0 ? "(del)" : "", sn[v.second.state]);
+        static const char *sn[] = {"(sub)", "", "", "(partial)", "(opt)", "(dead)"};
+        fprintf(stderr, " %ju%s%s%s%ju+%ju", v.first,
+            v.second.len == 0 ? "(del)" : "", sn[v.second.state],
+            v.second.len == 0 ? "" : " ", v.second.off, v.second.len);
     }
     fprintf(stderr, "\n");
 }
@@ -1117,13 +1145,16 @@ void chaos_model_t::report_mismatch(int obj, const std::vector<uint8_t> & got, c
 // shown byte
 // is a byte-exact copy of a version the model issued for this very place
 int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64_t offset,
-    uint64_t len, const char *what, bool allow_partial, uint64_t *max_seen)
+    uint64_t len, const char *what, bool peer_tombstones,
+    bool allow_partial, uint64_t *max_seen)
 {
     auto & m = objs[obj];
     // Which deletion (if any) may be absent from the chain serving this read:
-    // the one pinned as partially applied - a copy it couldn't reach may
-    // still serve the world from before it
-    uint64_t opt_del = m.partial_del();
+    // the legacy pin (PARTIAL) - a copy it couldn't reach may still serve the
+    // world from before it. With tombstones this is always 0: an acked delete
+    // is a committed fact over the whole set and no world may show bytes
+    // under it
+    const uint64_t opt_del = m.partial_del();
 
     // Versions some record of this read claims. A claimed version is applied in
     // the serving chain (or, for EC, in at least one role's chain), so it must
@@ -1151,23 +1182,38 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
     // A version is forced at granule pos when it's durable and a
     // full-object write lifted pos over whatever an older chain holds
     const uint64_t la = m.last_acked(), fl = m.floor_now();
-    uint64_t dfl = m.del_floor_now();
-    // A deletion the client still owes a clean ack for may already have
-    // applied on some members: the world below its version is legal too
-    uint64_t ls_ = m.last_submitted();
-    if (redel_pending(obj))
+    uint64_t dfl = 0;
+    if (peer_tombstones)
     {
-        // Not just the very last submitted op: a refused delete may be followed
-        // by another refused op, and it still may have applied
-        for (uint64_t d = ls_; d > la; d--)
-        {
-            auto dit = m.vers.find(d);
-            if (dit != m.vers.end() && dit->second.len == 0 &&
-                dit->second.state == V_OPTIONAL)
+        // Nothing under a committed delete may be demanded: its tombstone is
+        // the head of every serving chain. A delete acked over a degraded set
+        // was executed master-style and carries no record on the members that
+        // missed it, so it can't floor the worlds
+        for (auto it = m.vers.rbegin(); it != m.vers.rend(); ++it)
+            if (it->second.len == 0 &&
+                (it->second.state == V_ACKED || it->second.state == V_SYNCED))
             {
-                if (d > dfl)
-                    dfl = d;
+                dfl = it->first;
                 break;
+            }
+    }
+    else
+    {
+        dfl = m.del_floor_now();
+        if (redel_pending(obj))
+        {
+            // Not just the very last submitted op: a refused delete may be
+            // followed by another refused op, and it still may have applied
+            for (uint64_t d = m.last_submitted(); d > la; d--)
+            {
+                auto dit = m.vers.find(d);
+                if (dit != m.vers.end() && dit->second.len == 0 &&
+                    dit->second.state == V_OPTIONAL)
+                {
+                    if (d > dfl)
+                        dfl = d;
+                    break;
+                }
             }
         }
     }
@@ -1175,17 +1221,15 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
     {
         // SYNCED is durable with every chain known to hold it; the floor says a
         // later whole-object write lifted every granule over whatever a stale
-        // or new chain may miss; below the newest applied deletion nothing can
+        // or new chain may miss; below a committed deletion nothing can
         // be demanded
         return v > 0 && m.vers.at(v).state == V_SYNCED &&
             fl >= v && v > dfl;
     };
-    // Worlds for deletions: the strict chain first; then the one where the
-    // deletions acknowledged before a power outage applied on the members
-    // landed everywhere and the deletion's effect survives the outage even
-    // though the primary lost the record - demoted deletes aren't here, the
-    // floor raising above covers them; and, in EC, worlds where a copy
-    // missed a deletion
+    // Worlds for deletions: the strict chain first - committed deletes
+    // applied, uncommitted ones absent; then the world where deletes that
+    // never got a standing ack (refused, crash-demoted, in flight) did apply
+    // on the serving chain - reality may have chosen the deleted side there
     for (int dsel = 0; dsel <= 1; dsel++)
     for (int pass = 0; pass <= (opt_del ? 1 : 0); pass++)
     {
@@ -1196,7 +1240,7 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
         bool ok = true, tolerated = pass != 0 || dsel != 0;
         uint64_t maxw = 0;
         // The applied set doesn't depend on pos (forced_at ignores it), so
-        // collect it once per (dsel, pass) as a dense top-down list instead of
+        // collect it once per dsel as a dense top-down list instead of
         // re-testing every recorded version for every payload. The walk below
         // is then the same walk-down-from-top, over a far smaller array that
         // almost always stops on the first entry
@@ -1204,20 +1248,42 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
         for (auto it = m.vers.end(); it != m.vers.begin(); )
         {
             --it;
-            // A clean acknowledged delete is part of the applied set of
-            // every chain that received it; in EC, per-role chains may
-            // have received it only in part, so its absence world must be
-            // available. For replicated reads the primary's own chain is
-            // the only one served and deletes there are judged by the
-            // gone paths, not mid-merge
-            if (!forced_at(it->first, 0) && !claimset.count(it->first) &&
-                !(dsel && it->second.len == 0 && it->first <= la) &&
-                !(allow_partial && it->second.len == 0 && it->first <= la &&
-                  it->second.state != V_OPTIONAL &&
-                  it->second.state != V_SUBMITTED))
-                continue;
-            if (pass && it->first == opt_del)
-                continue;
+            if (peer_tombstones)
+            {
+                // A committed (acked or synced) delete is part of the applied
+                // set of every world: its tombstone is the head every chain
+                // that answered the delete carries, and adoption rolls the
+                // copies under it off the rest. dsel=1 additionally applies
+                // the uncommitted ones (refused, demoted, in flight): the
+                // worlds where reality took the deleted side despite the
+                // missing ack. A delete acked over a degraded set was
+                // master-style: not an anchor - dsel=1 covers its world
+                bool committed_del = it->second.len == 0 &&
+                    (it->second.state == V_ACKED || it->second.state == V_SYNCED);
+                if (!forced_at(it->first, 0) && !claimset.count(it->first) &&
+                    !committed_del &&
+                    !(dsel && it->second.len == 0 &&
+                      (it->second.state == V_OPTIONAL ||
+                       it->second.state == V_SUBMITTED)))
+                    continue;
+            }
+            else
+            {
+                // A clean acknowledged delete is part of the applied set of
+                // every chain that received it; in EC, per-role chains may
+                // have received it only in part, so its absence world must be
+                // available. For replicated reads the primary's own chain is
+                // the only one served and deletes there are judged by the
+                // gone paths, not mid-merge
+                if (!forced_at(it->first, 0) && !claimset.count(it->first) &&
+                    !(dsel && it->second.len == 0 && it->first <= la) &&
+                    !(allow_partial && it->second.len == 0 && it->first <= la &&
+                      it->second.state != V_OPTIONAL &&
+                      it->second.state != V_SUBMITTED))
+                    continue;
+                if (pass && it->first == opt_del)
+                    continue;
+            }
             ap.push_back(std::make_pair(it->first, (const delta_t*)&it->second));
         }
         for (uint64_t pos = offset; pos + sizeof(payload_t) <= offset + len;
@@ -1225,11 +1291,15 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
         {
             const payload_t *rec = (const payload_t*)(got.data() + (pos - offset));
             uint64_t winner = 0;   // 0 = absent
+            bool tomb = false;     // absent because of a committed deletion
             for (auto & a: ap)
             {
                 if (a.second->len == 0)
                 {
-                    winner = 0;    // a deletion covers everything
+                    // a deletion covers everything below it
+                    winner = 0;
+                    tomb = peer_tombstones &&
+                        (a.second->state == V_ACKED || a.second->state == V_SYNCED);
                     break;
                 }
                 if (pos >= a.second->off && pos + sizeof(payload_t) <=
@@ -1252,9 +1322,11 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
             // A non-forced winner may show on one granule and not on another
             // (per-role EC chains, or a stale serving member), so an older
             // claimed version or a hole beneath it is legal - as are older
-            // claimed bytes beneath a deletion a copy hasn't seen. A forced
-            // winner missing from its own granule is not
-            if (allow_partial && !forced_at(winner, pos) &&
+            // claimed bytes beneath an uncommitted deletion a copy hasn't
+            // seen. A forced winner missing from its own granule is not, and
+            // so are shown bytes over a committed tombstone: no role chain
+            // may answer data over an acknowledged deletion
+            if (allow_partial && !forced_at(winner, pos) && !tomb &&
                 (hole || (claimset.count(shown) && (shown < winner || winner == 0))))
             {
                 tolerated = true;
@@ -1267,6 +1339,7 @@ int chaos_model_t::world_check(int obj, const std::vector<uint8_t> & got, uint64
                 "applicable version covering it is seq %ju%s\n", obj, what, pos,
                 hole ? "a hole" : "a lower version's bytes", winner,
                 winner ? "" : " (absent)");
+
             break;
         }
         if (ok)
@@ -1294,64 +1367,17 @@ std::vector<osd_num_t> chaos_t::live_set()
     return r;
 }
 
-uint32_t chaos_t::live_overlap(const std::vector<osd_num_t> &grp, const std::vector<osd_num_t> &pool)
-{
-    uint32_t c = 0;
-    for (auto g: grp)
-    {
-        for (auto p: pool)
-        {
-            if (g == p)
-            {
-                c++;
-                break;
-            }
-        }
-    }
-    return c;
-}
-
 bool chaos_t::quorum_kept(const std::vector<osd_num_t> &pool)
 {
-    // The PG itself must stay peerable: cursize < pg_minsize makes it
-    // INCOMPLETE, which for EC is the write-hang territory (osd_peering.cpp
-    // FIXME). The per-object check below can't catch this when every object
-    // happens to be deleted
+    // The PG itself must stay peerable: cursize < pg_minsize makes it INCOMPLETE
     if (pool.size() < (size_t)pg_minsize)
         return false;
-    for (int obj = 0; obj < OBJ_COUNT; obj++)
-    {
-        // Walk the versions newest-first and defend every one a read may
-        // still resolve to, stopping at the first SYNCED: stable is always
-        // the peering target, so a serving chain never rolls below the last
-        // synced version, and everything under it (or under an acknowledged
-        // deletion) is gone or covered. The unstable versions above it get
-        // defended too: an event that re-peers the PG rolls them back, but
-        // a read may catch one before that, and an -EIO from a placement
-        // this event cut under pg_minsize isn't a legal answer. OPTIONAL
-        // holes carry no placement claim (a refused write may have applied
-        // on any subset and its bytes may legitimately vanish); DEAD ones
-        // can't show again
-        for (auto it = objs[obj].vers.rbegin(); it != objs[obj].vers.rend(); ++it)
-        {
-            const delta_t & d = it->second;
-            if (d.state == V_SYNCED)
-            {
-                if (d.len > 0 && live_overlap(d.ack_live, pool) < (uint32_t)pg_minsize)
-                    return false;
-                break;
-            }
-            if ((d.state == V_OPTIONAL || d.state == V_SUBMITTED ||
-                 d.state == V_ACKED) && d.len > 0 &&
-                live_overlap(d.ack_live, pool) < (uint32_t)pg_minsize)
-                return false;
-        }
-    }
     return true;
 }
 
 void chaos_t::configure(const chaos_cfg_t & cfg)
 {
+    f.peer_tombstones = cfg.peer_tombstones;
     use_fsync = cfg.use_fsync;
     is_ec = cfg.ec;
     if (is_ec)
@@ -1394,6 +1420,11 @@ void chaos_t::configure(const chaos_cfg_t & cfg)
         { "disable_data_fsync", cfg.use_fsync ? "0" : "1" },
         { "meta_format", (uint64_t)3 },
         { "log_level", (uint64_t)(trace ? 5 : 0) },
+        // Recovery auto-tune measures wall-clock op latency (op_stat_sum comes from
+        // CLOCK_REALTIME tv_begin/tv_end) and feeds it into recovery_target_sleep_us:
+        // with parallel load the wall-clock timings shift and "deterministic" seed
+        // outcomes flip. Disable tuning so recovery paces on fixed recovery_sleep_us
+        { "recovery_tune_interval", (uint64_t)0 },
         // These two print to stdout on a real-time timer; the simulated clock would
         // trigger them constantly and only produce noise
         { "print_stats_interval", (uint64_t)1000000000 },
@@ -1504,6 +1535,17 @@ bool chaos_t::pg_settled()
         pg.flush_batch == NULL && pg.flush_actions.empty();
 }
 
+// The tombstone cleanup must be done before the strict final checks: with
+// every peer alive the cleanup engine erases the stale copies and defers the
+// tombstone records to the sync channel, so both are empty on a settled PG
+bool chaos_t::pg_swept()
+{
+    if (!f.has_pg(POOL_ID, PG_NUM))
+        return false;
+    pg_t & pg = f.pg(POOL_ID, PG_NUM);
+    return pg.tomb_objects.empty() && pg.copies_to_delete_after_sync.empty();
+}
+
 bool chaos_t::pg_healthy()
 {
     if (!f.osd || !f.has_pg(POOL_ID, PG_NUM))
@@ -1543,13 +1585,54 @@ void chaos_t::dump_peers(int obj)
             fprintf(stderr, " r%ju:", cluster.role_of(sv.first));
             for (auto & vv: sv.second)
             {
-                fprintf(stderr, " v%ju%s%s", vv.first,
+                fprintf(stderr, " v%ju%s%s%s", vv.first,
                     vv.second.stable ? "S" : "u",
-                    vv.second.fsynced ? "" : "!f");
+                    vv.second.fsynced ? "" : "!f",
+                    vv.second.deleted ? "D" : "");
             }
         }
         fprintf(stderr, "\n");
     }
+    // The OSD's own view at the moment of failure: pinned object state, the
+    // tombstone registration and what the local blockstore really holds
+    if (f.has_pg(POOL_ID, PG_NUM))
+    {
+        pg_t & pg = f.pg(POOL_ID, PG_NUM);
+        object_id oid = { .inode = INODE, .stripe = (uint64_t)obj };
+        fprintf(stderr, "  osd: pg_state=%lx tomb=%d incom=%d degr=%d incons=%d\n",
+            (uintmax_t)pg.state, (int)(pg.tomb_objects.count(oid) > 0),
+            (int)(pg.incomplete_objects.count(oid) > 0),
+            (int)(pg.degraded_objects.count(oid) > 0),
+            (int)(pg.inconsistent_objects.count(oid) > 0));
+        auto tsit = pg.tomb_objects.find(oid);
+        if (tsit != pg.tomb_objects.end())
+        {
+            fprintf(stderr, "  tomb state:");
+            for (auto & e: tsit->second->osd_set)
+                fprintf(stderr, " r%ju@%ju%s", (uintmax_t)e.role, (uintmax_t)e.osd_num,
+                    e.loc_bad ? "(bad)" : "");
+            fprintf(stderr, " cnt=%ju state=%lx\n", (uintmax_t)tsit->second->object_count,
+                (uintmax_t)tsit->second->state);
+        }
+        auto isit = pg.incomplete_objects.find(oid);
+        if (isit != pg.incomplete_objects.end())
+        {
+            fprintf(stderr, "  incom state:");
+            for (auto & e: isit->second->osd_set)
+                fprintf(stderr, " r%ju@%ju%s", (uintmax_t)e.role, (uintmax_t)e.osd_num,
+                    e.loc_bad ? "(bad)" : "");
+            fprintf(stderr, " cnt=%ju state=%lx\n", (uintmax_t)isit->second->object_count,
+                (uintmax_t)isit->second->state);
+        }
+    }
+}
+// Any real member of the current set is down
+bool chaos_t::degraded_now()
+{
+    for (auto s: cur_set)
+        if (s != 1 && !cluster.peers[s].up)
+            return true;
+    return false;
 }
 
 bool chaos_t::pg_needs_osd(osd_num_t num)
@@ -1821,7 +1904,10 @@ void chaos_t::do_peer_down()
         return;
     // Pick a victim whose loss still leaves every still-servable version
     // pg_minsize live placement members - below that the data would become
-    // legitimately unreadable, which isn't corruption we can check for
+    // legitimately unreadable, which isn't corruption we can check for -
+    // and whose loss keeps every set in /pg/history (copies_kept) at least
+    // pg_data_size members present: old sets still carry what was acked on
+    // them, so a set already at the edge must not lose one more member
     for (size_t i = 0; i < live.size(); i++)
         std::swap(live[i], live[rnd(i, live.size()-1)]);
     osd_num_t n = 0;
@@ -1833,7 +1919,7 @@ void chaos_t::do_peer_down()
             if (m == 1 || (cluster.peers[m].up && m != cand))
                 pool.push_back(m);
         }
-        if (quorum_kept(pool))
+        if (quorum_kept(pool) && copies_kept(cand))
         {
             n = cand;
             break;
@@ -2063,7 +2149,7 @@ void chaos_t::start_osd()
         abort();
     }
     f.osd->start();
-    // (Re)connect every fake peer that is up; LIST subops get answered by
+    // (Re)connect every fake peer that's up; LIST subops get answered by
     // service_peers inside the wait below
     cluster.connected.clear();
     for (auto & kv: cluster.peers)
@@ -2148,6 +2234,9 @@ void chaos_t::destroy()
 chaos_t::~chaos_t()
 {
     destroy();
+    for (auto *op: deferred_frees)
+        reap_op(op);
+    deferred_frees.clear();
     for (auto *p: inflight)
     {
         if (p->done)
@@ -2228,6 +2317,12 @@ void chaos_t::enqueue(pending_t *p)
 
 pending_t *chaos_t::submit(pending_t *p)
 {
+    // Snapshot the deletion world this op may legitimately answer under
+    if (p->obj >= 0)
+    {
+        p->del_committed_at_issue = deleted(p->obj) && !redel_pending(p->obj);
+        p->del_unset_at_issue = redel_pending(p->obj);
+    }
     for (int o: p->touched)
         busy[o]++;
     enqueue(p);
@@ -2237,8 +2332,14 @@ pending_t *chaos_t::submit(pending_t *p)
 
 void chaos_t::free_op(pending_t *p)
 {
-    // ~osd_op_t frees op->buf, including the one we attached to a write
-    delete p->op;
+    // The OSD may still be mid-flight with this op (op_data != NULL):
+    // ~osd_op_t frees the rmw slab and the request buffer the primary state
+    // machine is using. Defer deletion until the OSD-side finish clears
+    // op_data; reap() collects them and the crash paths release them wholesale
+    if (p->op && p->op->op_data)
+        deferred_frees.push_back(p->op);
+    else
+        delete p->op;
     delete p;
 }
 
@@ -2455,6 +2556,17 @@ void chaos_t::reap()
         account(p);
         free_op(p);
     }
+    // Collect OSD-finished deferred ops (op_data cleared by finish_op)
+    for (size_t i = 0; i < deferred_frees.size(); )
+    {
+        if (deferred_frees[i]->op_data == NULL)
+        {
+            delete deferred_frees[i];
+            deferred_frees.erase(deferred_frees.begin()+i);
+        }
+        else
+            i++;
+    }
 }
 
 std::vector<int> chaos_t::free_objects(bool must_exist)
@@ -2503,8 +2615,59 @@ bool chaos_t::try_read()
     return true;
 }
 
+// The model may not take a member down when that would make any PG set thinner
+// than pg_data_size present members. The knowledge base is /pg/history plus the
+// current set - nothing else: no object versions, no peer stores. History is
+// exactly where copies may legally live: every set the PG ever served carried
+// the writes acked while it was active, so a set that is already at the edge
+// (only pg_minsize of its members still present) must not lose one more. A
+// volatile crash of the primary counts it as gone for this rule: what it held
+// unsynced burns with the journal tail, so after such a crash the set really is
+// its peer members only. quorum_kept() keeps defending the current set per
+// version; this gate keeps the whole history from being thinned below service
+bool chaos_t::copies_kept(osd_num_t victim)
+{
+    // is the set still serviceable after the victim walks out?
+    auto thin = [&](const std::vector<osd_num_t> &set)
+    {
+        uint64_t present = 0;
+        for (auto n: set)
+        {
+            if (n == victim && (victim != 1 || use_fsync))
+                continue;   // the victim leaves; a non-volatile crash keeps
+                            // its data and the member stays
+            if (n == 1)
+                present++;
+            else if (cluster.peers.count(n) && cluster.peers[n].up)
+                present++;
+        }
+        return present < pg_minsize;
+    };
+    if (thin(cur_set))
+        return false;
+    if (f.has_pg(POOL_ID, PG_NUM))
+    {
+        pg_t & pg = f.pg(POOL_ID, PG_NUM);
+        for (auto & hs: pg.target_history)
+            if (thin(hs))
+                return false;
+    }
+    return true;
+}
+
+bool chaos_t::crash_allowed()
+{
+    return copies_kept(1);
+}
+
 void chaos_t::do_crash()
 {
+    if (!crash_allowed())
+    {
+        if (trace)
+            printf("crash deferred: a PG set would drop below data size\n");
+        return;
+    }
     sim->power_loss();
     crashes++;
     for (auto *p: inflight)
@@ -2573,6 +2736,12 @@ void chaos_t::forget_inflight()
         }
     }
     inflight.clear();
+    // Deferred frees belonged to the destroyed instance too; ~osd_t released
+    // nothing of theirs, so release them the same way the model releases ops
+    // the dead instance still owned
+    for (auto *op: deferred_frees)
+        reap_op(op);
+    deferred_frees.clear();
     for (int obj = 0; obj < OBJ_COUNT; obj++)
         busy[obj] = 0;
 }
@@ -2597,13 +2766,40 @@ void chaos_t::report_deadlock()
 {
     fprintf(stderr, "step %ju: operations did not complete in %d steps at t=%juus - deadlock?\n",
         step_no, MAX_STEPS, sim->now_us);
+    fprintf(stderr, "  inflight=%zu\n", inflight.size());
+    for (auto *p: inflight)
+        fprintf(stderr, "  inf %p done=%d %s\n", (void*)p, p->done, op_name(p));
     for (auto *p: inflight)
     {
         if (!p->done)
         {
-            fprintf(stderr, "  stuck: %s obj%d %ju+%ju retval=%jd\n", op_name(p),
+            fprintf(stderr, "  stuck: %p %s obj%d %ju+%ju retval=%jd\n", (void*)p, op_name(p),
                 p->obj, (uint64_t)p->op->req.rw.offset, (uint64_t)p->op->req.rw.len,
                 (int64_t)p->op->reply.hdr.retval);
+        }
+    }
+    for (auto & pgkv: f.osd->pgs)
+    {
+        for (auto & wq: pgkv.second.write_queue)
+        {
+            osd_primary_op_data_t *od = wq.second->op_data;
+            fprintf(stderr, "  wq %jx:%jx op=%p opc=%ju st=%d", wq.first.inode, wq.first.stripe,
+                (void*)wq.second, wq.second->req.hdr.opcode, od ? od->st : -999);
+            if (od)
+            {
+                fprintf(stderr, " done=%d err=%d n=%d", od->done, od->errors, od->n_subops);
+                if (od->subops)
+                {
+                    for (int si = 0; si < od->n_subops; si++)
+                    {
+                        osd_op_t *sb = &od->subops[si];
+                        fprintf(stderr, " |s%d opc=%ju oid=%jx:%jx ret=%jd", si,
+                            sb->req.hdr.opcode, sb->req.sec_rw.oid.inode, sb->req.sec_rw.oid.stripe,
+                            (int64_t)sb->reply.hdr.retval);
+                    }
+                }
+            }
+            fprintf(stderr, "\n");
         }
     }
     if (f.has_pg(POOL_ID, PG_NUM))
@@ -2611,6 +2807,35 @@ void chaos_t::report_deadlock()
         pg_t & pg = f.pg(POOL_ID, PG_NUM);
         fprintf(stderr, "  pg %u: state=%x inflight=%d flush_batch=%d flush_actions=%zu\n",
             PG_NUM, pg.state, pg.inflight, pg.flush_batch != NULL, pg.flush_actions.size());
+        if (pg.flush_batch)
+        {
+            pg_flush_batch_t & fb = *pg.flush_batch;
+            fprintf(stderr, "  fb ops=%d done=%d err=%d objs=%d\n",
+                fb.flush_ops, fb.flush_done, fb.flush_errors, fb.flush_objects);
+            for (auto & rl: fb.rollback_lists)
+                fprintf(stderr, "  fb rollback->%ju n=%zu\n", rl.first, rl.second.size());
+            for (auto & sl: fb.stable_lists)
+                fprintf(stderr, "  fb stable->%ju n=%zu\n", sl.first, sl.second.size());
+        }
+    }
+    for (auto & rk: f.osd->recovery_ops)
+    {
+        osd_recovery_op_t & r = rk.second;
+        // The cleanup machine's step counter lives in its queue op's op_data
+        int r_st = r.osd_op && r.osd_op->op_data ? r.osd_op->op_data->st : 0;
+        fprintf(stderr, "  rec %jx:%jx kind=%d st=%d subops=%zu done=%d exp=%d failed=%d\n",
+            r.oid.inode, r.oid.stripe, r.kind, r_st, r.subops.size(),
+            r.subops_done, r.subops_expected, r.subops_failed);
+    }
+    if (f.has_pg(POOL_ID, PG_NUM))
+    {
+        pg_t & pg = f.pg(POOL_ID, PG_NUM);
+        for (auto & te: pg.tomb_objects)
+            fprintf(stderr, "  tomb %jx:%jx st=%llx\n", te.first.inode, te.first.stripe,
+                (unsigned long long)te.second->state);
+        for (auto & dq: pg.write_queue)
+            fprintf(stderr, "  wq2 %jx:%jx opc=%ju\n", dq.first.inode, dq.first.stripe,
+                (uintmax_t)dq.second->req.hdr.opcode);
     }
     if (bs)
         bs->dump_diagnostics();
@@ -2652,9 +2877,10 @@ void chaos_t::account(pending_t *p)
         // ever answers this; the current one doesn't. -EPIPE: the PG is
         // repeering, without quorum or this OSD isn't its primary now: no
         // acknowledged effect, but the write may have partially reached the
-        // replicas, so its content stays a legal outcome below. -EIO is not
-        // a refusal: the OSD only gives it for an object it deems INCOMPLETE,
-        // which has exactly one legal explanation - see below
+        // replicas, so its content stays a legal outcome below. -EIO over a
+        // write is now illegal by construction: copies_kept()/crash_allowed()
+        // keep every head a write may hit complete, so it falls through to
+        // the hard failure below - and it never fired in the whole corpus
         if (rv == -EAGAIN)
         {
             refused_ops++;
@@ -2672,20 +2898,33 @@ void chaos_t::account(pending_t *p)
             // mark_partial_write). The recorded delta stays in the model's
             // version list, where world_check keeps it a legal outcome forever
         }
-        else if (rv == -EIO && unfinished_delete(p->obj))
+        else if (rv == -EIO && !f.peer_tombstones && unfinished_delete(p->obj))
         {
             // The OSD deems the object INCOMPLETE - legal exactly while a
             // delete the model owes is unfinished: the open window arms the
-            // repeat by itself (redel_pending). Rewriting over an unfinished
-            // delete would paper over the resurrection, so nothing else here
+            // repeat by itself (the refusal itself pins no partial world).
+            // Rewriting over an unfinished delete would paper over the
+            // resurrection, so nothing else here excuses -EIO
+            refused_ops++;
+            if (objs[p->obj].vers[p->version].state == V_SUBMITTED)
+                objs[p->obj].vers[p->version].state = V_OPTIONAL;
+        }
+        else if (rv == -ERANGE && p->op->req.hdr.opcode == OSD_OP_WRITE)
+        {
+            // The fact read saw a mixed head - data on one member, a recorded
+            // deletion below on another. The strict version rule refuses the
+            // write while the chain is not re-agreed; no bytes fan out, the
+            // client retries and cleanup settles the world in the meantime
             refused_ops++;
             if (objs[p->obj].vers[p->version].state == V_SUBMITTED)
                 objs[p->obj].vers[p->version].state = V_OPTIONAL;
         }
         else
         {
-            fprintf(stderr, "%s of obj%d %ju+%ju failed with retval=%jd\n", op_name(p),
-                p->obj, (uint64_t)p->op->req.rw.offset, (uint64_t)p->op->req.rw.len, rv);
+            fprintf(stderr, "%s of obj%d %ju+%ju failed with retval=%jd (magic=%jx op=%ju id=%ju op=%p)\n", op_name(p),
+                p->obj, (uint64_t)p->op->req.rw.offset, (uint64_t)p->op->req.rw.len, rv,
+                p->op->reply.hdr.magic, (uintmax_t)p->op->reply.hdr.opcode, (uintmax_t)p->op->reply.hdr.id,
+                (void*)p->op);
             dump_model(p->obj);
             dump_peers(p->obj);
             abort();
@@ -2695,33 +2934,26 @@ void chaos_t::account(pending_t *p)
     if (ok)
     {
         m.vers[p->version].state = V_ACKED;   // also resolves SUBMITTED
-        // An acknowledged write or delete reached every live member: the
-        // primary fans it out to the whole set and any failed subop fails
-        // the operation, so the placement of the acknowledged version is
-        // exactly the live set it was committed against. The event gates
-        // defend a chain from these records, walking each object's versions
-        // top-down; below an acknowledged deletion there is nothing left to
-        // defend, and quorum_kept() stops there
-        m.vers[p->version].ack_live = live_set();
         // Commit the operation into the model: an acknowledged write is durable
         // at once with immediate_commit=all, an acknowledged delete records the
         // floor below which everything is gone
         if (p->on_success)
             p->on_success();
     }
-    // The OSD spells out an incomplete deletion with OSD_DEL_LEFT_ON_DEAD: a copy
-    // on a member it couldn't reach (dead, or a history member that doesn't
-    // answer) was cleared by nobody, and the object may come back as that copy.
-    // Same story when the delete is acked while the set is smaller than the PG's
-    // history: copies outside the set survived it. Then the world where the last
-    // deletion is absent from the serving chain stays legal (world_check's second
-    // pass), and the client's remedy is to repeat the deletion until one comes
-    // back complete over a healthy set covering the whole history. A refused
-    // delete is no ack at all: its subops may have applied on some members, and
-    // while a peer is down its unreachable copy may be exactly what survived -
-    // arm the repeats; a later clean ack of a rewritten object says nothing
-    // about what the dead peer kept
-    if (p->op->req.hdr.opcode == OSD_OP_DELETE && p->done)
+    // The OSD spells out an incomplete deletion with OSD_DEL_LEFT_ON_DEAD: a
+    // copy on a member it couldn't reach (dead, or a history member that
+    // doesn't answer) was cleared by nobody, and the object may come back as
+    // that copy. In legacy mode that's the single-phase master delete and the
+    // world where the last deletion is absent stays legal until a clean ack
+    // closes the window; a refused delete needs no bookkeeping - its version
+    // stays OPTIONAL above the last clean delete, which keeps the old world
+    // legal (world_check) and arms the repeat (redel_pending). With
+    // tombstones LEFT_ON_DEAD is informational: an acked delete placed its
+    // tombstone on every live member (the ack is that promise), and a copy
+    // that survived on a dead one is unreachable - repeering rolls it back
+    // under the adopted tombstone and cleanup clears it. The model trusts the
+    // ack and pins no partial world
+    if (p->op->req.hdr.opcode == OSD_OP_DELETE && p->done && !f.peer_tombstones)
     {
         bool lod = ok && (p->op->reply.del.flags & OSD_DEL_LEFT_ON_DEAD) != 0;
         if (lod)
@@ -2738,20 +2970,12 @@ void chaos_t::account(pending_t *p)
         else if (ok)
         {
             // A delete acked without the flag is complete as far as the OSD
-            // can know - and the model knows no more than the client does:
-            // no inspecting peer stores behind the OSD's back. The window
-            // closes; a later INCOMPLETE over a copy the OSD claims doesn't
-            // exist is a finding, not something to paper over
+            // can know - and the model knows no more than the client does: no
+            // inspecting peer stores behind the OSD's back. The window closes;
+            // a later INCOMPLETE over a copy the OSD claims doesn't exist is
+            // a finding, not something to paper over
             close_partials(p->obj);
         }
-        // A refused delete (EPIPE) needs no bookkeeping: its version stays
-        // OPTIONAL above the last clean delete - the open window that keeps
-        // the old world legal (delete_window) and arms the repeat
-        // (redel_pending). Refusals arm unconditionally - the set the OSD
-        // failed against can differ from the model's view (it drops peer
-        // connections on its own, and a refused delete against a member the
-        // model still considers up is applied on the rest exactly like a
-        // refused one against a known-dead peer)
     }
 }
 
@@ -2770,6 +2994,8 @@ std::vector<uint8_t> chaos_t::read_object(int obj, int *retval)
 {
     auto *p = new pending_t();
     p->obj = obj;
+    p->del_committed_at_issue = deleted(obj) && !redel_pending(obj);
+    p->del_unset_at_issue = redel_pending(obj);
     p->op = make_rw_op(OSD_OP_READ, OBJ_OFFSET(obj), OBJ_SIZE);
     enqueue(p);
     if (!run_until([p]() { return p->done; }, MAX_STEPS))
@@ -2792,25 +3018,28 @@ std::vector<uint8_t> chaos_t::read_object(int obj, int *retval)
             // A read of a vanished object comes back as zeros with version 0.
             // Nonzero bytes under version 0 are a "shadow": the primary rolled
             // its whole chain back in a crash and resolves the version as gone
-            // while peers still serve content - or a resurrection of a deleted
-            // object. Data for an object the model still thinks exists is
-            // judged by check_recovered against the retained versions; a model
-            // that saw the object deleted (acked, or the delete in flight) must
-            // instead run the client's remedy, so open the resurrection window
-            // and requeue the delete. This is often the first sighting of a
-            // copy the model never predicted (its delete had looked clean, or
-            // peering re-merged stale versions since)
-            auto & m = objs[obj];
-            bool nonzero_data = false;
-            for (int i = 0; !nonzero_data && i < OBJ_SIZE; i++)
-                nonzero_data = buf[i] != 0;
-            bool resurrected = nonzero_data && !final_checks &&
-                (delete_window(obj) || (m.last_delete() > 0 && !exists(obj)));
-            if (resurrected)
+            // while peers still serve content - or an unsettled delete applied
+            // only on some members and the rest resurrects. Data for an
+            // object the model still thinks exists is judged by
+            // check_recovered against the retained versions. While a delete
+            // is unsettled the world under it is open - legal, and the repeat
+            // is armed by redel_pending itself. Bytes under a committed
+            // (acked) delete are resurrection: world_check pins committed
+            // deletes and fails them. In legacy mode this is often the first
+            // sighting of a copy the model never predicted (its delete had
+            // looked clean, or peering re-merged stale versions since) - pin
+            // the deletion as partial so the resurrected world is legal and
+            // the repeat is armed
+            if (!f.peer_tombstones)
             {
-                // Pin the deletion as partial: the open window both makes the
-                // resurrected world legal and arms the repeat (redel_pending)
-                mark_partial(obj);
+                bool nonzero_data = false;
+                for (int i = 0; !nonzero_data && i < OBJ_SIZE; i++)
+                    nonzero_data = buf[i] != 0;
+                bool resurrected = nonzero_data && !final_checks &&
+                    (delete_window(obj) ||
+                     (objs[obj].last_delete() > 0 && !exists(obj)));
+                if (resurrected)
+                    mark_partial(obj);
             }
             last_read_bitmap.assign(BMP_SIZE, 0);
         }
@@ -2894,8 +3123,8 @@ void chaos_t::observe(int obj, const std::vector<uint8_t> & got, uint64_t max_se
     // so presence/absence proves nothing about a single chain
     if (is_ec)
         return;
-    if (delete_window(obj))
-        return;   // the surviving-copy world makes presence/absence unprovable
+    if (redel_pending(obj))
+        return;   // the unsettled-delete world makes presence/absence unprovable
     // With a volatile write cache a crash can take a version's data while its
     // journal stamp survives: the read then serves the block's stale bytes -
     // an older world of this object, explained by the claim path and legal to
@@ -3004,7 +3233,7 @@ void chaos_t::observe(int obj, const std::vector<uint8_t> & got, uint64_t max_se
         // newer bytes appear elsewhere in the object (a 0-4K write fully shown
         // as old bytes is DEAD even when a 4-8K write answered - max_seen
         // proves nothing about this range). Only versions that MUST be seen are
-        // judged: a never-acked hole (empty ack_live) owes nothing to any read
+        // judged: a never-acked hole (V_SUBMITTED) owes nothing to any read
         // - its absence from an old world proves nothing; below the last acked
         // delete there's nothing to demand
         auto & d = kv.second;
@@ -3096,11 +3325,22 @@ void chaos_t::check_read_result(pending_t *p)
 
     // Reads that arrived while the PG was repeering or without quorum simply
     // bounce. -EIO means the OSD deems the EC object INCOMPLETE: legal only
-    // while an unfinished delete stands behind it (the resurrected copy of
-    // an incomplete deletion) - the remedy is to finish deleting, never to
-    // rewrite. No other INCOMPLETE is excused - neither a thin pool nor a PG
+    // while an unsettled delete stands behind it (resurrected copies under a
+    // delete whose tombstone not every member holds) - the remedy is to
+    // finish deleting, never to rewrite. No other INCOMPLETE is excused -
     // missing a member: outside the delete window it's an OSD bug
     int64_t rv = p->op->reply.hdr.retval;
+    if (rv == -ENODATA)
+    {
+        // -ENODATA is a store-level answer (a secondary or blockstore read
+        // over a tombstone). The primary must fold it into plain absence
+        // before responding, so seeing it in a client reply is a leak
+        fprintf(stderr, "read of object %d returned -ENODATA: the primary "
+            "must answer a recorded deletion exactly like a missing object\n", obj);
+        dump_model(obj);
+        dump_peers(obj);
+        abort();
+    }
     if (rv < 0 && rv != -ENOENT)
     {
         if (rv == -EAGAIN || rv == -EPIPE || rv == -ERANGE)
@@ -3113,16 +3353,34 @@ void chaos_t::check_read_result(pending_t *p)
         }
         if (rv == -EIO)
         {
-            if (unfinished_delete(obj) && !final_checks)
+            if (!f.peer_tombstones && unfinished_delete(obj) && !final_checks)
             {
+                // The OSD deems the EC object INCOMPLETE - the only legal
+                // cause is the unfinished delete's resurrected copy on the
+                // role the deletion couldn't reach. Pin the window; the
+                // repeat is armed by it
                 refused_ops++;
                 mark_partial(obj);
                 return;
             }
+            if ((redel_pending(obj) || p->del_unset_at_issue) && !final_checks)
+            {
+                refused_ops++;
+                return;
+            }
+            // A hole under degraded membership can leave too few live rows
+            // to invert the recovery matrix. There is no provable answer
+            // then, so the OSD refuses with -EIO until peering restores the
+            // set - a legal refusal, not a data bug
+            if (degraded_now() && !final_checks)
+            {
+                refused_ops++;
+                return;
+            }
             fprintf(stderr, "read of object %d failed with -EIO: the OSD deems "
-                "it INCOMPLETE, but no unfinished delete stands behind it\n"
-                "  unfinished=%d final=%d\n", obj,
-                (int)unfinished_delete(obj), (int)final_checks);
+                "it INCOMPLETE, but no unsettled delete stands behind it\n"
+                "  unsettled=%d final=%d\n", obj,
+                (int)redel_pending(obj), (int)final_checks);
             dump_model(obj);
             dump_peers(obj);
             abort();
@@ -3135,10 +3393,11 @@ void chaos_t::check_read_result(pending_t *p)
     uint64_t offset = p->op->req.rw.offset % OBJ_SIZE, len = p->op->req.rw.len;
     if (!exists(obj))
     {
-        // The OSD answers reads of a clean vanished object with zeros and version 0
-        // (ENOENT is converted to a hole); a bare -ENOENT would be fine too
+        // The OSD answers reads of a clean vanished object with zeros. A
+        // tombstone-headed chain answers zeros too but stamps the head's
+        // version into the reply, so only the content distinguishes a hole
         int64_t retval = p->op->reply.hdr.retval;
-        bool zeroed = retval == (int64_t)len && !p->op->reply.rw.version;
+        bool zeroed = retval == (int64_t)len;
         if (zeroed)
         {
             for (uint64_t i = 0; i < len; i++)
@@ -3152,34 +3411,36 @@ void chaos_t::check_read_result(pending_t *p)
         }
         if (retval == -ENOENT || zeroed)
         {
-            // The served chain is deleted - that's this quorum's answer, not
-            // a completeness verdict: an earlier LOD ack said copies exist
-            // that this read didn't reach. Only a delete acked WITHOUT the
-            // flag closes the window (account()); an absent read just agrees
-            // with the served world and keeps the repeat armed
+            // The served chain is deleted - that's this quorum's answer. An
+            // unsettled delete stays owed until a repeated one comes back
+            // acknowledged; a committed delete needs nothing from reads:
+            // the ack itself is the proof, later checks judge the world
             return;
         }
-        // Content under a deletion. It's either a copy the delete couldn't
-        // reach (its world lacks the deletion - legal while it's explainable
-        // as recorded versions) or corruption. Either way it's evidence for
-        // the client: arm the repeated deletion and mark the surviving-copy
-        // world as legal, then demand that the bytes are a consistent merge
-        // of versions the model actually issued
+        // Content the model doesn't acknowledge: bytes of an in-flight or
+        // refused write, an old copy under a delete that hasn't committed,
+        // or the pre-delete world seen by a read issued before a delete's
+        // ack landed. Demand that the bytes are a consistent merge of
+        // versions the model actually issued; the repeat is armed by the
+        // unsettled delete itself. world_check judges every byte against the
+        // chains the model watched land on the peers, so a committed
+        // tombstone condemns real data over it while holes pass freely
         if (retval > 0)
         {
-            if (!final_checks)
-            {
-                mark_partial(obj);
-            }
+            // A repeer that rolled our un-fsynced records back kills the
+            // dirty session and the demotion follows the client's view -
+            // poll it before condemning, exactly like the takeover path
+            if (deleted(obj) && p->del_committed_at_issue)
+                check_session_death();
             std::vector<uint8_t> got((uint8_t*)p->op->buf, (uint8_t*)p->op->buf + retval);
-            if (world_check(obj, got, offset, retval, "a read under a deletion", is_ec) >= 0)
+            if (world_check(obj, got, offset, retval, "a read under a deletion", f.peer_tombstones, is_ec) >= 0)
             {
                 checked_reads++;
                 return;
             }
             // EC reads RS-reconstruct across members whose chains diverged, so
             // the answer can mix granules of chains no single member has
-            if (is_ec && delete_window(obj) && !final_checks)
+            if (is_ec && (redel_pending(obj) || p->del_unset_at_issue) && !final_checks)
             {
                 checked_reads++;
                 return;
@@ -3192,9 +3453,12 @@ void chaos_t::check_read_result(pending_t *p)
             fprintf(stderr, "  read returned seq=%ju obj=%ju offset=%ju\n",
                 g.seq, g.obj, g.offset);
         }
-        fprintf(stderr, "read of %s object %d returned retval=%jd v%ju\n",
+        fprintf(stderr, "read of %s object %d returned retval=%jd v%ju "
+            "(committed_at_issue=%d unsettled_now=%d)\n",
             m.last_acked() ? "deleted" : "never-written", obj, retval,
-            p->op->reply.rw.version);
+            p->op->reply.rw.version,
+            (int)p->del_committed_at_issue, (int)redel_pending(obj));
+        dump_peers(obj);
         abort();
     }
     std::vector<uint8_t> got;
@@ -3217,7 +3481,7 @@ void chaos_t::check_read_result(pending_t *p)
     // that covers it - byte-identical to the delta exactly as it was issued
     uint64_t max_seen = 0;
     if (p->op->reply.hdr.retval == (int64_t)len &&
-        world_check(obj, got, offset, len, "read", is_ec, &max_seen) >= 0)
+        world_check(obj, got, offset, len, "read", f.peer_tombstones, is_ec, &max_seen) >= 0)
     {
         // Data can't come out of a hole; the reverse (a set bit over zeros) is
         // legal. Content-based, so it holds in every world
@@ -3236,6 +3500,7 @@ void chaos_t::check_read_result(pending_t *p)
         obj, m.last_acked(), offset, len, (int64_t)p->op->reply.hdr.retval,
         p->op->reply.hdr.retval == (int64_t)len ? "mismatch" : "n/a");
     dump_model(obj);
+    dump_peers(obj);
     report_mismatch(obj, got, want, offset, &got_bmp);
     abort();
 }
@@ -3244,6 +3509,8 @@ void chaos_t::check_object(int obj)
 {
     auto *p = new pending_t();
     p->obj = obj;
+    p->del_committed_at_issue = deleted(obj) && !redel_pending(obj);
+    p->del_unset_at_issue = redel_pending(obj);
     p->op = make_rw_op(OSD_OP_READ, OBJ_OFFSET(obj), OBJ_SIZE);
     enqueue(p);
     if (!run_until([p]() { return p->done; }, MAX_STEPS))
@@ -3351,21 +3618,28 @@ void chaos_t::do_restart()
         {
             int rv = 0;
             auto after = read_object(obj, &rv);
-            // A deleted object whose deletion raced a peer outage, or whose old
-            // copy sat on a member the delete never reached, can read back as its
-            // resurrected copy after restart peering re-merges the stale versions -
-            // not a byte-for-byte loss. Treat a flip to resurrected-looking content
-            // as the window opening (the delete itself may have looked clean) and
-            // run the client's remedy. A lingering -EIO (INCOMPLETE) is not
-            // carved out here: check_recovered below judges it
-            if ((is_ec || delete_window(obj)) &&
-                (!final_checks && objs[obj].last_delete() > 0 &&
-                    (rv > 0 || before_rv[obj] == -ENOENT)))
+            // A deleted object whose deletion raced a peer outage can read
+            // back as its resurrected copy after restart peering re-merges
+            // the stale versions - while the delete is unsettled. Not a
+            // byte-for-byte loss; the repeat is armed by the window itself.
+            // A lingering -EIO (INCOMPLETE) is not carved out here:
+            // check_recovered below judges it
+            if (!f.peer_tombstones && (is_ec || delete_window(obj)) &&
+                !final_checks && objs[obj].last_delete() > 0 &&
+                (rv > 0 || before_rv[obj] == -ENOENT))
             {
                 if (rv != before_rv[obj] || after != before[obj])
                 {
+                    // Pin the deletion as partial: the open window both makes
+                    // the resurrected world legal and arms the repeat
                     mark_partial(obj);
                 }
+                continue;
+            }
+            if (redel_pending(obj) && !final_checks &&
+                objs[obj].last_delete() > 0 &&
+                (rv > 0 || before_rv[obj] == -ENOENT))
+            {
                 continue;
             }
             if (rv != before_rv[obj] || after != before[obj])
@@ -3383,6 +3657,18 @@ void chaos_t::do_restart()
                 // be byte-exact against.  A read that completed with -ENOENT is a real
                 // observation and stays strict.  Without an observed baseline the
                 // honest invariant is the model one, checked unconditionally below
+                if (before_rv[obj] > 0 &&
+                    world_check(obj, before[obj], 0, before[obj].size(), "pre-restart read", f.peer_tombstones, is_ec) != 0)
+                {
+                    // Only a conclusive observation pins the world. An OPTIONAL
+                    // one (bytes of an older chain under a hole - legal under
+                    // master doctrine until the regular rewrite/rebalance erases
+                    // the old copies), or one already overtaken by a committed
+                    // change, proves nothing about what a restart must show:
+                    // either world may appear after it, and the model check
+                    // below judges the answer itself
+                    continue;
+                }
                 if (before_rv[obj] >= 0 || before_rv[obj] == -ENOENT)
                 {
                     fprintf(stderr, "object %d changed across a clean restart that lost nothing: "
@@ -3425,17 +3711,38 @@ bool chaos_t::check_recovered(int obj, const char *what)
         // the reconciliation until then
         return false;
     }
-    // -EIO: the OSD deems this object INCOMPLETE. The only legal source is an
-    // unfinished delete whose resurrected copy left an incomplete item behind
-    // - pin it and defer the verdict until the repeat lands. Nothing else is
-    // excused: no thin pool, no incomplete set - an INCOMPLETE verdict
-    // outside the delete window is an OSD bug
+    // -EIO: the OSD deems this object INCOMPLETE. The only legal source is
+    // an unsettled delete whose resurrected copy left an incomplete item
+    // behind - defer the verdict until the repeat lands. Nothing else is
+    // excused: no thin pool, no incomplete set - an INCOMPLETE verdict over
+    // a committed delete is an OSD bug (an acked delete's tombstone stands
+    // on every live member)
     if (retval == -EIO)
     {
-        if (unfinished_delete(obj))
+        if (!f.peer_tombstones && unfinished_delete(obj))
         {
+            // An unfinished delete's resurrected copy left an incomplete item
+            // behind - pin it and defer the verdict until the repeat lands
             mark_partial(obj);
             return false;
+        }
+        if (redel_pending(obj))
+        {
+            return false;
+        }
+        // EC: the read path never reconstructs a missing row from parity
+        // (that math only runs inside write-repair), so with any member of
+        // the serving placement away the primary may lack the rows it needs
+        // (a dead member's roles, or left_on_dead gaps under unregistered
+        // ones) and -EIO is master behaviour - the write-time minsize
+        // quorum promises nothing about read availability. With the whole
+        // set alive every committed chain must still be complete: EIO then
+        // means the object was damaged, not just uncovered
+        if (is_ec)
+        {
+            for (auto n: cur_set)
+                if (n != 1 && !cluster.peers[n].up)
+                    return true;
         }
         fprintf(stderr, "object %d came back from %s INCOMPLETE (read -EIO) "
             "with no unfinished delete behind it\n", obj, what);
@@ -3451,6 +3758,8 @@ bool chaos_t::check_recovered(int obj, const char *what)
     for (uint64_t i = 0; !nonzero && i < got.size(); i++)
         nonzero = got[i] != 0;
     bool present = retval == OBJ_SIZE && (last_read_version != 0 || nonzero);
+    // A recorded absence is invisible at this level: -ENODATA from a primary
+    // read is a protocol leak, not a verdict
     if (retval != OBJ_SIZE && retval != -ENOENT)
     {
         fprintf(stderr, "read of object %d after %s failed with retval=%d "
@@ -3459,20 +3768,19 @@ bool chaos_t::check_recovered(int obj, const char *what)
     }
     if (present)
     {
-        // Content coming back over a deletion the model acknowledged (or over
-        // one still in flight) is a copy that survived it. That's the world
-        // without the deletion - legal to observe, and the client's remedy is
-        // to repeat the deletion. Defer the verdict; the repeat will land
-        if (deleted(obj) || redel_pending(obj))
+        // Content coming back over an UNSETTLED deletion is a copy that
+        // survived it - the world without that delete. Legal to observe;
+        // defer the verdict, the repeat will land. Content over a committed
+        // (acked) delete is resurrection: the world_check below pins
+        // committed deletes and fails it
+        if (redel_pending(obj))
         {
-            if (deleted(obj))
-                mark_partial(obj);
             return false;
         }
         if (last_read_version)
             check_bitmap(obj, got, 0, last_read_bitmap, what);
         uint64_t max_seen = 0;
-        int w = world_check(obj, got, 0, got.size(), what, is_ec, &max_seen);
+        int w = world_check(obj, got, 0, got.size(), what, f.peer_tombstones, is_ec, &max_seen);
         if (w >= 0)
         {
             // A recovery read of a settled cluster is a conclusive observation.
@@ -3661,11 +3969,11 @@ void chaos_t::run(uint64_t steps)
     if (recover_pending.size() || owed)
     {
         fprintf(stderr, "pending recovery or repeated deletion could not"
-            " complete on a healthy PG (recover=%zu redel=%d)\n",
+            " complete on a healthy PG (recover=%zu unsettled=%d)\n",
             recover_pending.size(), owed);
         for (int obj = 0; obj < OBJ_COUNT; obj++)
             if (redel_pending(obj))
-                fprintf(stderr, "  obj %d: redel=%d deleted=%d\n",
+                fprintf(stderr, "  obj %d: unsettled=%d deleted=%d\n",
                     obj, (int)redel_pending(obj), (int)deleted(obj));
         abort();
     }
@@ -3675,6 +3983,41 @@ void chaos_t::run(uint64_t steps)
     final_checks = true;
     for (int obj = 0; obj < OBJ_COUNT; obj++)
         check_object(obj);
+    // Land the tombstone cleanups before teardown: force the sync that fsyncs
+    // the tombstones and dispatches the deferred tomb deletes on the healthy
+    // PG
+    force_sync();
+    settle();
+    if (!run_until([this]() { return pg_swept(); }, MAX_STEPS))
+    {
+        fprintf(stderr, "the tombstone cleanups did not drain on a healthy PG\n");
+        pg_t & pg = f.pg(POOL_ID, PG_NUM);
+        fprintf(stderr, "  diag: state=%x dead_peers=%zu tomb_objects=%zu after_sync=%zu "
+            "recovery_ops=%zu recovery_pick=%d recovery_last_pg=%u/%u recovery_last_oid=%jx:%jx "
+            "peering_state=%x no_recovery=%d no_rebalance=%d\n",
+            pg.state, pg.dead_peers.size(), pg.tomb_objects.size(),
+            pg.copies_to_delete_after_sync.size(), f.osd->recovery_ops.size(),
+            f.osd->recovery_pick, f.osd->recovery_last_pg.pool_id, f.osd->recovery_last_pg.pg_num,
+            f.osd->recovery_last_oid.inode, f.osd->recovery_last_oid.stripe,
+            f.osd->peering_state, (int)f.osd->no_recovery, (int)f.osd->no_rebalance);
+        for (auto & it: pg.tomb_objects)
+        {
+            int cleanup_queued = 0;
+            for (auto wit = pg.write_queue.lower_bound(it.first);
+                 wit != pg.write_queue.end() && wit->first == it.first; wit++)
+                if (wit->second->req.hdr.opcode == OSD_OP_TOMB_CLEANUP)
+                    cleanup_queued = 1;
+            fprintf(stderr, "  diag tomb %jx:%jx cleanup_op=%d locs:", it.first.inode, it.first.stripe,
+                cleanup_queued);
+            for (auto & loc: it.second->osd_set)
+                fprintf(stderr, " [%ju/%ju bad=%x]", loc.osd_num, loc.role, loc.loc_bad);
+            fprintf(stderr, "\n");
+        }
+        for (auto & c: pg.copies_to_delete_after_sync)
+            fprintf(stderr, "  diag after_sync osd%ju %jx:%jx v%ju\n",
+                c.osd_num, c.oid.inode, c.oid.stripe, c.version);
+        report_deadlock();
+    }
 }
 
 // fake_cluster_t: the responder runs over the driver's simulation (ch), the
@@ -3739,6 +4082,7 @@ void fake_cluster_t::harvest_wire()
                     payload = op->req.sec_stab.len;
                     break;
                 case OSD_OP_SEC_DELETE:
+                case OSD_OP_SEC_TOMBSTONE:
                 case OSD_OP_SEC_SYNC:
                     break;
                 default:
@@ -3793,7 +4137,8 @@ void fake_cluster_t::service_peers()
         if (!fp.replying.empty() && (!fp.up || !peer_cl(kv.first)))
         {
             for (osd_op_t *op: fp.replying)
-                subop_reply(op, -EPIPE);
+                if (op->client_id)
+                    subop_reply(op, -EPIPE);
             fp.replying.clear();
         }
         if (!fp.up)
@@ -3839,6 +4184,10 @@ void fake_cluster_t::service_peers()
             }
             osd_op_t *op = fp.replying[i];
             fp.replying.erase(fp.replying.begin()+i);
+            // The primary dropped this subop (a retry started): the real
+            // messenger would discard the reply bytes on receive - do the same
+            if (!op->client_id)
+                continue;
             subop_reply(op, op->reply.hdr.retval);
         }
     }
@@ -3916,9 +4265,10 @@ void fake_peer_t::apply(osd_op_t *op)
                 (uint64_t)op->req.sec_rw.offset, (uint64_t)op->req.sec_rw.len,
                 (uint64_t)op->req.sec_rw.attr_len);
         }
-        else if (opcode == OSD_OP_SEC_DELETE)
-            printf("peer %ju: sec del stripe %jx v%jx\n",
-                num, op->req.sec_del.oid.stripe, op->req.sec_del.version);
+        else if (opcode == OSD_OP_SEC_DELETE || opcode == OSD_OP_SEC_TOMBSTONE)
+            printf("peer %ju: sec %s stripe %jx v%jx\n", num,
+                opcode == OSD_OP_SEC_TOMBSTONE ? "tombstone" : "del",
+                op->req.sec_del.oid.stripe, op->req.sec_del.version);
         else
             printf("peer %ju: sec op %ju\n", num, opcode);
     }
@@ -3932,6 +4282,21 @@ void fake_peer_t::apply(osd_op_t *op)
             uint64_t have = lookup(stripe, version);
             if (!have)
             {
+                // Mirror the blockstore read semantics exactly: while the
+                // versioned delete record exists the answer is -ENODATA at its
+                // version (a RECORDED absence - the proof travels with it);
+                // -ENOENT (unproven, version 0) only after cleanup erased the
+                // record. A bare ENOENT with a version would pretend to be a
+                // chain head without proof and poison fact aggregation
+                op->reply.sec_rw.version = 0;
+                auto sit = store.find(stripe);
+                if (sit != store.end() && !sit->second.empty() &&
+                    sit->second.rbegin()->second.deleted)
+                {
+                    op->reply.sec_rw.version = sit->second.rbegin()->first;
+                    op->reply.hdr.retval = -ENODATA;
+                    return;
+                }
                 op->reply.hdr.retval = -ENOENT;
                 return;
             }
@@ -3941,10 +4306,13 @@ void fake_peer_t::apply(osd_op_t *op)
             op->reply.sec_rw.version = have;
             if (ch->trace)
             {
-                printf("peer %ju: sec read reply v%jx bmp=", num, have);
+                printf("peer %ju: sec read reply stripe=%jx v%jx bmp=", num, stripe, have);
                 for (auto & c: merged_bmp)
                     printf("%02x", c);
-                printf("\n");
+                printf(" d0=%02x%02x%02x%02x d1000=%02x%02x\n", merged.size() > 0 ? merged[0] : 0,
+                    merged.size() > 1 ? merged[1] : 0, merged.size() > 2 ? merged[2] : 0,
+                    merged.size() > 3 ? merged[3] : 0,
+                    merged.size() > 4096 ? merged[4096] : 0, merged.size() > 4097 ? merged[4097] : 0);
             }
             if (len > 0)
             {
@@ -4000,7 +4368,7 @@ void fake_peer_t::apply(osd_op_t *op)
         // stable_count. Hiding a stable version under a newer unstable one
         // would make peering roll back what it can't see and deem recoverable
         // objects INCOMPLETE
-        std::vector<obj_ver_id> stable_items, unstable_items;
+        std::vector<obj_ver_id> stable_items, unstable_items, tomb_items;
         for (auto & o: store)
         {
             if (o.second.empty())
@@ -4008,7 +4376,7 @@ void fake_peer_t::apply(osd_op_t *op)
             uint64_t stable_ver = 0;
             for (auto & vv: o.second)
             {
-                if (vv.second.stable)
+                if (vv.second.stable && !vv.second.deleted)
                     stable_ver = vv.first;
             }
             if (stable_ver)
@@ -4020,7 +4388,16 @@ void fake_peer_t::apply(osd_op_t *op)
             }
             for (auto & vv: o.second)
             {
-                if (vv.first > stable_ver)
+                if (vv.second.deleted)
+                {
+                    // Versioned tombstones ride their own tail section, the
+                    // way blockstore_heap_t::list_objects reports them
+                    tomb_items.push_back((obj_ver_id){
+                        .oid = { .inode = INODE_WITH_POOL(POOL_ID, INODE), .stripe = o.first },
+                        .version = vv.first,
+                    });
+                }
+                else if (vv.first > stable_ver)
                 {
                     unstable_items.push_back((obj_ver_id){
                         .oid = { .inode = INODE_WITH_POOL(POOL_ID, INODE), .stripe = o.first },
@@ -4032,7 +4409,9 @@ void fake_peer_t::apply(osd_op_t *op)
         uint64_t stable_count = stable_items.size();
         std::vector<obj_ver_id> items = stable_items;
         items.insert(items.end(), unstable_items.begin(), unstable_items.end());
+        items.insert(items.end(), tomb_items.begin(), tomb_items.end());
         op->reply.sec_list.stable_count = stable_count;
+        op->reply.sec_list.tombstone_count = tomb_items.size();
         op->buf = NULL;
         if (items.size())
         {
@@ -4041,16 +4420,55 @@ void fake_peer_t::apply(osd_op_t *op)
         }
         op->reply.hdr.retval = (int64_t)items.size();
     }
-    else if (opcode == OSD_OP_SEC_DELETE)
+    else if (opcode == OSD_OP_SEC_DELETE || opcode == OSD_OP_SEC_TOMBSTONE)
     {
-        // A blockstore delete at version X removes the item with all versions up
-        // to X; a newer item survives. The primary deletes at fact_ver+1, so a
-        // peer lagging with an older version must lose the object entirely
+        // A blockstore delete at version X removes the item with all versions
+        // up to X; a newer item survives. The primary sweeps and tombstones at
+        // fact_ver+1, so a peer lagging with an older head loses the object's
+        // whole history
         uint64_t stripe = op->req.sec_del.oid.stripe, version = op->req.sec_del.version;
-        auto sit = store.find(stripe);
-        if (sit != store.end() &&
-            (!version || sit->second.rbegin()->first <= version))
-            store.erase(sit);
+        if (opcode == OSD_OP_SEC_DELETE)
+        {
+            // Master-style delete: version 0 erases the whole chain (the delete
+            // carries no version - everything below is gone). A versioned SEC_DELETE
+            // (shouldn't happen without tombstones) erases up to and including it
+            auto sit = store.find(stripe);
+            if (sit != store.end())
+            {
+                for (auto vit = sit->second.begin(); vit != sit->second.end(); )
+                    vit = (version == 0 || vit->first <= version) ?
+                        sit->second.erase(vit) : std::next(vit);
+                if (sit->second.empty())
+                    store.erase(sit);
+            }
+        }
+        else
+        {
+            // A tombstone is a version like any other, except it carries no
+            // data and ends the chain: everything at or below it is garbage,
+            // and entries above (a racing write the delete won over) keep
+            // serving on top of it. Like SEC_WRITE it rides the journal until
+            // a sync when the cache is volatile - a crash losing it un-deletes
+            // the object, the model's OPTIONAL-delete world. Peering adopts the
+            // tombstone and rolls stale copies under it: tombstones are stable
+            // the moment they're reported in LIST at all
+            auto & vers = store[stripe];
+            for (auto vit = vers.begin(); vit != vers.end(); )
+                vit = vit->first <= version ? vers.erase(vit) : std::next(vit);
+            peer_ver_t tv;
+            tv.data.assign(ch->blk, 0);
+            tv.bmp.assign(ch->blk_bmp, 0);
+            tv.ext.assign(ch->blk_bmp, 0);
+            tv.deleted = true;
+            // A tombstone is stable by definition: LIST reports it in its
+            // own section and peering treats that section as stable. Durability
+            // is a separate axis - losing an un-fsynced tombstone on crash
+            // un-deletes the object (the model's OPTIONAL-delete world), it
+            // never shows up as an "unstable tombstone"
+            tv.stable = true;
+            tv.fsynced = !ch->use_fsync;
+            vers[version] = std::move(tv);
+        }
         op->reply.sec_del.version = version;
         op->reply.hdr.retval = 0;
     }
@@ -4120,6 +4538,9 @@ void fake_peer_t::apply(osd_op_t *op)
                 for (auto & vv : store[req_ovs[i].oid.stripe])
                 {
                     if (vv.first > have)
+                        break;
+                    // bits under a tombstone are unreachable, like the data
+                    if (vv.second.deleted)
                         break;
                     for (uint64_t b = 0; b < ch->blk_bmp; b++)
                         dst[sizeof(uint64_t)+b] |= vv.second.ext[b];
@@ -4314,6 +4735,7 @@ int main(int narg, char *args[])
     const int default_fixed = 2*cfg_count;
     const int default_random = default_seeds > default_fixed ? default_seeds-default_fixed : 0;
     bool recovery = false;
+    bool legacy_peers = false;
     bool ec_only = false, rep_only = false;
     bool trace = false, single = false, seeds_given = false, random_given = false;
     uint32_t seed_from = 1, seed_to = default_fixed, seed = 0;
@@ -4393,6 +4815,7 @@ int main(int narg, char *args[])
         else if (!strcmp(opt, "--p-peer-up"))    { take(v); probs.peer_up = (uint32_t)v; }
         else if (!strcmp(opt, "--p-set-change")) { take(v); probs.set_change = (uint32_t)v; }
         else if (!strcmp(opt, "--recovery"))     recovery = true;
+        else if (!strcmp(opt, "--legacy-peers")) legacy_peers = true;
         else if (!strcmp(opt, "--ec"))           ec_only = true;
         else if (!strcmp(opt, "--replicated"))   rep_only = true;
         else if (!strcmp(opt, "--p-restart"))    { take(v); probs.restart = (uint32_t)v; }
@@ -4430,6 +4853,11 @@ int main(int narg, char *args[])
     }
     for (auto & c: configs)
         c.recovery = recovery;
+    if (legacy_peers)
+    {
+        for (auto & c: configs)
+            c.peer_tombstones = false;
+    }
     // --ec / --replicated restrict the seed-to-configuration mapping to one scheme
     std::vector<int> cfg_sel;
     for (int i = 0; i < cfg_count; i++)

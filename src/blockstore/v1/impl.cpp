@@ -406,6 +406,13 @@ void blockstore_impl_t::enqueue_op(blockstore_op_t *op)
         ringloop->set_immediate([op]() { std::function<void (blockstore_op_t*)>(op->callback)(op); });
         return;
     }
+    if (op->opcode == BS_OP_TOMBSTONE)
+    {
+        // Tombstones are only supported by the heap blockstore (meta_format 3)
+        op->retval = -EOPNOTSUPP;
+        ringloop->set_immediate([op]() { std::function<void (blockstore_op_t*)>(op->callback)(op); });
+        return;
+    }
     if ((op->opcode == BS_OP_WRITE || op->opcode == BS_OP_WRITE_STABLE || op->opcode == BS_OP_DELETE) && !enqueue_write(op))
     {
         ringloop->set_immediate([op]() { std::function<void (blockstore_op_t*)>(op->callback)(op); });
@@ -541,6 +548,7 @@ resume_1:
 
 void blockstore_impl_t::process_list(blockstore_op_t *op)
 {
+    op->tombstone_count = 0; // the v1 store never has tombstones
     uint32_t list_pg = op->pg_number+1;
     uint32_t pg_count = op->pg_count;
     uint64_t pg_stripe_size = op->pg_alignment;

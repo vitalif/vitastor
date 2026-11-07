@@ -2,6 +2,7 @@
 // License: VNPL-1.1 (see README.md for details)
 
 #include "osd.h"
+#include "osd_primary.h"
 
 #define FLUSH_BATCH 512
 
@@ -9,6 +10,13 @@ static_assert(FLUSH_BATCH <= MAX_SIMPLE_PAYLOAD_SIZE / sizeof(obj_ver_id));
 
 void osd_t::submit_pg_flush_ops(pg_t & pg)
 {
+    if (pg.flush_actions.empty())
+    {
+        // Nothing to flush, an empty batch would make the PG hang
+        pg.state = pg.state & ~PG_HAS_UNCLEAN;
+        report_pg_state(pg);
+        return;
+    }
     pg_flush_batch_t *fb = new pg_flush_batch_t();
     pg.flush_batch = fb;
     auto it = pg.flush_actions.begin(), prev_it = pg.flush_actions.begin();
@@ -263,52 +271,67 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op)
         return false;
     }
     uint64_t now_us = monotonic_us();
-    // Restart scanning from the same degraded/misplaced status as the last time
-    for (int tried_degraded = 0; tried_degraded < 2; tried_degraded++)
+    // Cycle through degraded (recovery), misplaced (rebalance) and tombstone
+    // cleanup, restarting the scan from the kind handled last time
+    for (int tried = 0; tried < OSD_REC_MAX; tried++)
     {
-        if (recovery_last_degraded ? !no_recovery : !no_rebalance)
+        int kind = (recovery_pick + tried) % OSD_REC_MAX;
+        if ((kind == OSD_REC_DEGRADED && no_recovery) || (kind == OSD_REC_MISPLACED && no_rebalance))
         {
-            // Don't try to "recover" misplaced objects if "recovery" would make them degraded
-            auto mask = recovery_last_degraded ? (PG_ACTIVE | PG_HAS_DEGRADED) : (PG_ACTIVE | PG_DEGRADED | PG_HAS_MISPLACED);
-            auto check = recovery_last_degraded ? (PG_ACTIVE | PG_HAS_DEGRADED) : (PG_ACTIVE | PG_HAS_MISPLACED);
-            // Restart scanning from the same PG as the last time
-        restart:
-            for (auto pg_it = pgs.lower_bound(recovery_last_pg); pg_it != pgs.end(); pg_it++)
+            continue;
+        }
+        // Don't try to "recover" misplaced objects if "recovery" would make them degraded
+        auto mask = kind == OSD_REC_DEGRADED ? (PG_ACTIVE | PG_HAS_DEGRADED) :
+            kind == OSD_REC_MISPLACED ? (PG_ACTIVE | PG_DEGRADED | PG_HAS_MISPLACED) : (PG_ACTIVE | PG_HAS_TOMB);
+        auto check = kind == OSD_REC_DEGRADED ? (PG_ACTIVE | PG_HAS_DEGRADED) :
+            kind == OSD_REC_MISPLACED ? (PG_ACTIVE | PG_HAS_MISPLACED) : (PG_ACTIVE | PG_HAS_TOMB);
+        // Restart scanning from the same PG as the last time
+    restart:
+        for (auto pg_it = pgs.lower_bound(recovery_last_pg); pg_it != pgs.end(); pg_it++)
+        {
+            auto & src = kind == OSD_REC_DEGRADED ? pg_it->second.degraded_objects :
+                kind == OSD_REC_MISPLACED ? pg_it->second.misplaced_objects : pg_it->second.tomb_objects;
+            if ((pg_it->second.state & mask) == check && pg_it->second.recovery_retry_us <= now_us && src.size() > 0 &&
+                (kind != OSD_REC_TOMBSTONE || !(pg_it->second.state & PG_LEFT_ON_DEAD)))
             {
-                auto & src = recovery_last_degraded ? pg_it->second.degraded_objects : pg_it->second.misplaced_objects;
-                if ((pg_it->second.state & mask) == check && src.size() > 0 && pg_it->second.recovery_retry_us <= now_us)
+                auto pool_it = st_cli->pool_config.find(pg_it->first.pool_id);
+                if (pool_it != st_cli->pool_config.end() && pool_it->second.backfillfull)
                 {
-                    auto pool_it = st_cli->pool_config.find(pg_it->first.pool_id);
-                    if (pool_it != st_cli->pool_config.end() && pool_it->second.backfillfull)
+                    // Skip the pool
+                    recovery_last_pg.pool_id++;
+                    goto restart;
+                }
+                // Restart scanning from the next object
+                for (auto obj_it = src.upper_bound(recovery_last_oid); obj_it != src.end(); obj_it++)
+                {
+                    if (kind == OSD_REC_TOMBSTONE)
                     {
-                        // Skip the pool
-                        recovery_last_pg.pool_id++;
-                        goto restart;
+                        // Cleanup must wait for the fsync of tombstone and misplaced deletions
+                        auto erase_it = pg_it->second.unsynced_deletes.find(obj_it->first);
+                        if (erase_it != pg_it->second.unsynced_deletes.end() &&
+                            erase_it->second > sync_del_done)
+                            continue;
                     }
-                    // Restart scanning from the next object
-                    for (auto obj_it = src.upper_bound(recovery_last_oid); obj_it != src.end(); obj_it++)
+                    if (recovery_ops.find(obj_it->first) == recovery_ops.end())
                     {
-                        if (recovery_ops.find(obj_it->first) == recovery_ops.end())
+                        op.kind = kind;
+                        recovery_pick = (kind + 1) % OSD_REC_MAX;
+                        recovery_last_oid = op.oid = obj_it->first;
+                        recovery_pg_done++;
+                        // Switch to another PG after recovery_pg_switch operations
+                        // to always mix all PGs during recovery but still benefit
+                        // from recovery queue depth greater than 1
+                        if (recovery_pg_done >= recovery_pg_switch)
                         {
-                            op.degraded = recovery_last_degraded;
-                            recovery_last_oid = op.oid = obj_it->first;
-                            recovery_pg_done++;
-                            // Switch to another PG after recovery_pg_switch operations
-                            // to always mix all PGs during recovery but still benefit
-                            // from recovery queue depth greater than 1
-                            if (recovery_pg_done >= recovery_pg_switch)
-                            {
-                                recovery_pg_done = 0;
-                                recovery_last_pg.pg_num++;
-                                recovery_last_oid = {};
-                            }
-                            return true;
+                            recovery_pg_done = 0;
+                            recovery_last_pg.pg_num++;
+                            recovery_last_oid = {};
                         }
+                        return true;
                     }
                 }
             }
         }
-        recovery_last_degraded = !recovery_last_degraded;
         recovery_last_pg = {};
         recovery_last_oid = {};
     }
@@ -317,6 +340,42 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op)
 
 void osd_t::submit_recovery_op(osd_recovery_op_t *op)
 {
+    if (log_level > 2)
+    {
+        printf("Submitting recovery operation for %jx:%jx (%s)\n", op->oid.inode, op->oid.stripe,
+            op->kind == OSD_REC_TOMBSTONE ? "tombstone cleanup" : (op->kind == OSD_REC_MISPLACED ? "misplaced" : "degraded"));
+    }
+    if (op->kind == OSD_REC_TOMBSTONE)
+    {
+        // Tombstone cleanup runs as an internal write-like operation
+        osd_op_t *cleanup_op = new osd_op_t();
+        osd_primary_op_data_t *od = (osd_primary_op_data_t*)calloc_or_die(1, sizeof(osd_primary_op_data_t));
+        od->oid = op->oid;
+        od->recovery_op = op;
+        cleanup_op->op_type = OSD_OP_IN;
+        cleanup_op->client_id = SELF_CLIENT;
+        cleanup_op->op_data = od;
+        cleanup_op->req = (osd_any_op_t){ .rw = {
+            .header = {
+                .magic = SECONDARY_OSD_OP_MAGIC,
+                .opcode = OSD_OP_TOMB_CLEANUP,
+            },
+            .inode = op->oid.inode,
+        } };
+        cleanup_op->callback = [this, op](osd_op_t *qop)
+        {
+            if (qop->reply.hdr.retval == -EPIPE)
+            {
+                // Cancelled by a repeer/stop - retry
+                ringloop->set_immediate([this]() { continue_recovery(); });
+            }
+            // Deletes the queue op (op->osd_op) and the recovery_ops entry
+            finish_recovery_op(op);
+        };
+        op->osd_op = cleanup_op;
+        exec_op(cleanup_op);
+        return;
+    }
     op->osd_op = new osd_op_t();
     op->osd_op->op_type = OSD_OP_OUT;
     op->osd_op->req = (osd_any_op_t){
@@ -331,10 +390,6 @@ void osd_t::submit_recovery_op(osd_recovery_op_t *op)
             .len = 0,
         },
     };
-    if (log_level > 2)
-    {
-        printf("Submitting recovery operation for %jx:%jx (%s)\n", op->oid.inode, op->oid.stripe, op->degraded ? "degraded" : "misplaced");
-    }
     op->osd_op->client_id = SELF_CLIENT;
     op->osd_op->callback = [this, op](osd_op_t *osd_op)
     {
@@ -427,7 +482,7 @@ void osd_t::tune_recovery()
 {
     static int accounted_ops[] = {
         OSD_OP_SEC_READ, OSD_OP_SEC_WRITE, OSD_OP_SEC_WRITE_STABLE,
-        OSD_OP_SEC_STABILIZE, OSD_OP_SEC_SYNC, OSD_OP_SEC_DELETE
+        OSD_OP_SEC_STABILIZE, OSD_OP_SEC_SYNC, OSD_OP_SEC_DELETE, OSD_OP_SEC_TOMBSTONE
     };
     uint64_t total_client_usec = 0, total_recovery_usec = 0, recovery_count = 0;
     for (int i = 0; i < sizeof(accounted_ops)/sizeof(accounted_ops[0]); i++)

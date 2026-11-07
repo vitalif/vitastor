@@ -50,12 +50,24 @@ struct osd_object_id_t
     object_id oid;
 };
 
+#define OSD_REC_DEGRADED 0
+#define OSD_REC_MISPLACED 1
+#define OSD_REC_TOMBSTONE 2
+#define OSD_REC_MAX 3
+
 struct osd_recovery_op_t
 {
-    int st = 0;
-    bool degraded = false;
+    // OSD_REC_*: 0 = degraded (recovery), 1 = misplaced (rebalance), 2 = tombstone cleanup
+    int kind = 0;
     object_id oid = { 0 };
     osd_op_t *osd_op = NULL;
+
+    // OSD_REC_FORGET fields
+    std::vector<osd_op_t*> subops;
+    int subops_done = 0, subops_failed = 0;
+    int subops_expected = 0;
+    uint64_t tomb_ver = 0;
+    pg_osd_set_state_t *state = NULL;
 };
 
 // Posted as /osd/inodestats/$osd, then accumulated by the monitor
@@ -109,6 +121,7 @@ struct osd_stab_ref_t
 };
 
 struct osd_test_fixture_t;
+struct osd_primary_op_data_t;
 
 class osd_t
 {
@@ -198,6 +211,7 @@ class osd_t
     int reshard_timer_id = -1;
     int copies_to_delete_after_sync_count = 0;
     uint64_t misplaced_objects = 0, degraded_objects = 0, incomplete_objects = 0, inconsistent_objects = 0, corrupted_objects = 0;
+    uint64_t tombstone_objects = 0;
     int peering_state = 0;
     std::map<object_id, osd_recovery_op_t> recovery_ops;
     // OSD-owned in-flight ops (flush batches, peering LIST subops): their only
@@ -205,9 +219,9 @@ class osd_t
     // to release what a dropped callback will never free
     robin_hood::unordered_set<osd_op_t*> pending_owned_ops;
     std::map<object_id, osd_op_t*> scrub_ops;
-    bool recovery_last_degraded = true;
-    pool_pg_num_t recovery_last_pg;
-    object_id recovery_last_oid;
+    int recovery_pick = 0;
+    pool_pg_num_t recovery_last_pg = {};
+    object_id recovery_last_oid = {};
     int recovery_pg_done = 0, recovery_done = 0;
     int recovery_retry_timer_id = -1;
     osd_op_t *autosync_op = NULL;
@@ -224,6 +238,10 @@ class osd_t
 
     // Unstable writes
     uint64_t unstable_write_count = 0;
+    // next sequence number used to track SYNCed deletions (pg_del_t::seq, unsynced_deletes)
+    uint64_t sync_del_seq = 0;
+    // completed SYNC sequence number
+    uint64_t sync_del_done = 0;
     std::map<osd_object_id_t, uint64_t> unstable_writes;
     std::deque<osd_op_t*> syncs_in_progress;
     std::vector<osd_op_t*> delete_wakeups;
@@ -339,6 +357,9 @@ class osd_t
     bool pick_next_recovery(osd_recovery_op_t &op);
     void submit_recovery_op(osd_recovery_op_t *op);
     void finish_recovery_op(osd_recovery_op_t *op);
+    void continue_primary_forget(osd_op_t *cur_op);
+    void handle_forget_subop(osd_recovery_op_t *op, osd_op_t *sub, bool failed);
+    void submit_forget_subop(object_id oid, uint64_t version, osd_num_t osd, osd_recovery_op_t *op);
     bool continue_recovery();
     void schedule_recovery_retry();
     pg_osd_set_state_t* change_osd_set(pg_osd_set_state_t *st, pg_t *pg);
@@ -385,11 +406,14 @@ class osd_t
     void continue_primary_write(osd_op_t *cur_op);
     void continue_primary_sync(osd_op_t *cur_op);
     void continue_primary_del(osd_op_t *cur_op);
+    void alloc_write_ver(pg_t & pg, osd_primary_op_data_t *op_data);
+    bool report_epoch(pg_t & pg);
     bool check_write_queue(osd_op_t *cur_op, pg_t & pg);
     void pg_cancel_flush_waiting_ops(pg_t & pg);
     pg_osd_set_state_t* add_object_to_set(pg_t & pg, const object_id oid, const pg_osd_set_t & osd_set,
         uint64_t old_pg_state, int log_at_level);
-    bool remove_object_from_state(object_id & oid, pg_osd_set_state_t **object_state, pg_t &pg, bool report = true);
+    bool remove_object_from_state(object_id & oid, pg_osd_set_state_t **object_state, pg_t &pg,
+        bool report = true);
     pg_osd_set_state_t *mark_object(pg_t & pg, object_id oid, pg_osd_set_state_t *prev_object_state, bool ref,
         std::function<int(pg_osd_set_t & new_set)> calc_set);
     pg_osd_set_state_t *mark_object_corrupted(pg_t & pg, object_id oid, pg_osd_set_state_t *prev_object_state,
@@ -408,10 +432,11 @@ class osd_t
     int submit_primary_subop_batch(int submit_type, inode_t inode, uint64_t op_version,
         osd_rmw_stripe_t *stripes, const osd_num_t* osd_set, osd_op_t *cur_op, int subop_idx, int zero_read);
     void submit_primary_subop(osd_op_t *cur_op, osd_op_t *subop,
-        osd_rmw_stripe_t *si, bool wr, inode_t inode, uint64_t op_version);
+        osd_rmw_stripe_t *si, bool wr, inode_t inode, uint64_t op_version, bool save_si);
     bool submit_to_osd(osd_op_t *subop, osd_num_t osd_num);
-    void submit_primary_del_subops(osd_op_t *cur_op, osd_num_t *cur_set, uint64_t set_size, pg_osd_set_t & loc_set);
-    void submit_primary_del_batch(osd_op_t *cur_op, obj_ver_osd_t *chunks_to_delete, int chunks_to_delete_count);
+    void submit_primary_del_subops(osd_op_t *cur_op, osd_num_t *cur_set, uint64_t set_size, pg_osd_set_t & loc_set, bool as_tombstone = false);
+    void submit_primary_del_batch(osd_op_t *cur_op, obj_ver_osd_t *chunks_to_delete, int chunks_to_delete_count, bool as_tombstone = false);
+    void register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg, bool all_applied, const pg_osd_set_t *known_locs);
     void submit_primary_sync_subops(osd_op_t *cur_op);
     void submit_primary_stab_subops(osd_op_t *cur_op);
     void submit_primary_rollback_subops(osd_op_t *cur_op, const osd_num_t* osd_set);

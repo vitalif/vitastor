@@ -3,9 +3,9 @@
 
 #include "pg_states.h"
 
-const int pg_state_bit_count = 17;
+const int pg_state_bit_count = 18;
 
-const int pg_state_bits[17] = {
+const int pg_state_bits[18] = {
     PG_STARTING,
     PG_PEERING,
     PG_INCOMPLETE,
@@ -23,9 +23,10 @@ const int pg_state_bits[17] = {
     PG_HAS_INVALID,
     PG_LEFT_ON_DEAD,
     PG_SCRUBBING,
+    PG_HAS_TOMB,
 };
 
-const char *pg_state_names[17] = {
+const char *pg_state_names[18] = {
     "starting",
     "peering",
     "incomplete",
@@ -43,27 +44,30 @@ const char *pg_state_names[17] = {
     "has_invalid",
     "left_on_dead",
     "scrubbing",
+    "has_tomb",
 };
 
-const int object_state_bit_count = 8;
+const int object_state_bit_count = 9;
 
-const int object_state_bits[8] = {
+const int object_state_bits[9] = {
     OBJ_DEGRADED,
     OBJ_INCOMPLETE,
     OBJ_MISPLACED,
     OBJ_CORRUPTED,
     OBJ_INCONSISTENT,
+    OBJ_TOMB,
     OBJ_NEEDS_STABLE,
     OBJ_NEEDS_ROLLBACK,
     0,
 };
 
-const char *object_state_names[8] = {
+const char *object_state_names[9] = {
     "degraded",
     "incomplete",
     "misplaced",
     "corrupted",
     "inconsistent",
+    "tomb",
     "needs_stable",
     "needs_rollback",
     "clean",

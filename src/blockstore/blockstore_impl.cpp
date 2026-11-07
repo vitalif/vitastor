@@ -149,7 +149,8 @@ void blockstore_impl_t::loop()
             {
                 wr_st = dequeue_read(op);
             }
-            else if (op->opcode == BS_OP_WRITE || op->opcode == BS_OP_WRITE_STABLE || op->opcode == BS_OP_DELETE)
+            else if (op->opcode == BS_OP_WRITE || op->opcode == BS_OP_WRITE_STABLE ||
+                op->opcode == BS_OP_DELETE || op->opcode == BS_OP_TOMBSTONE)
             {
                 wr_st = dequeue_write(op);
                 has_unfinished_writes = has_unfinished_writes || (wr_st != 2);
@@ -321,7 +322,8 @@ void blockstore_impl_t::enqueue_op(blockstore_op_t *op)
         ringloop->set_immediate([op]() { std::function<void (blockstore_op_t*)>(op->callback)(op); });
         return;
     }
-    if ((op->opcode == BS_OP_WRITE || op->opcode == BS_OP_WRITE_STABLE || op->opcode == BS_OP_DELETE) && !enqueue_write(op))
+    if ((op->opcode == BS_OP_WRITE || op->opcode == BS_OP_WRITE_STABLE ||
+        op->opcode == BS_OP_DELETE || op->opcode == BS_OP_TOMBSTONE) && !enqueue_write(op))
     {
         ringloop->set_immediate([op]() { std::function<void (blockstore_op_t*)>(op->callback)(op); });
         return;
@@ -367,8 +369,8 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
         return;
     }
     obj_ver_id *result = NULL;
-    size_t stable_count = 0, unstable_count = 0;
-    int res = heap->list_objects(list_pg, op->min_oid, op->max_oid, &result, &stable_count, &unstable_count);
+    size_t stable_count = 0, unstable_count = 0, tombstone_count = 0;
+    int res = heap->list_objects(list_pg, op->min_oid, op->max_oid, &result, &stable_count, &unstable_count, &tombstone_count);
     if (op->list_stable_limit)
     {
         // Ordered result is expected - used by scrub
@@ -376,7 +378,8 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
         std::sort(result, result + stable_count);
         if (stable_count >= op->list_stable_limit)
         {
-            // Return unstable versions only up to the last stable object, the caller continues after it
+            // Layout is [stable][unstable][tombstones]
+            // Return unstable and tombstone versions only up to the last stable object
             object_id last_oid = result[op->list_stable_limit-1].oid;
             size_t kept = 0;
             for (size_t i = 0; i < unstable_count; i++)
@@ -385,11 +388,18 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
                     result[op->list_stable_limit + kept++] = result[stable_count+i];
             }
             unstable_count = kept;
+            for (size_t i = 0; i < tombstone_count; i++)
+            {
+                if (!(last_oid < result[stable_count+unstable_count+i].oid))
+                    result[op->list_stable_limit + kept++] = result[stable_count+unstable_count+i];
+            }
+            tombstone_count = kept - unstable_count;
             stable_count = op->list_stable_limit;
         }
     }
     op->version = stable_count;
-    op->retval = res == 0 ? stable_count+unstable_count : -res;
+    op->tombstone_count = tombstone_count;
+    op->retval = res == 0 ? stable_count+unstable_count+tombstone_count : -res;
     op->buf = (uint8_t*)result;
     FINISH_OP(op);
 }

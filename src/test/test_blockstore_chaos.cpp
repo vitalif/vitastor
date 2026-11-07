@@ -54,6 +54,8 @@ struct chaos_probs_t
     // Submit nothing, just let the simulation run for one event
     uint32_t wait = 500;
     uint32_t write = 60, del = 6, read = 40, sync = 30, stabilize = 50, rollback = 6;
+    // Versioned tombstones - only used on configurations with .tombstones = true
+    uint32_t tomb = 6;
     // Restart the store cleanly - everything in flight is allowed to finish first
     uint32_t restart = 1;
     // Pull the plug right now, whatever happens to be in flight
@@ -66,6 +68,9 @@ struct chaos_probs_t
 };
 
 static chaos_probs_t probs;
+// Set when --p-tombstone is given explicitly - then tombstones are used on every
+// v2 configuration, not only the ones marked with .tombstones
+static bool tomb_given = false;
 
 // What a single step decided to do
 enum chaos_action_t
@@ -74,6 +79,7 @@ enum chaos_action_t
     ACT_RESTART,
     ACT_WRITE,
     ACT_DELETE,
+    ACT_TOMBSTONE,
     ACT_READ,
     ACT_SYNC,
     ACT_STABILIZE,
@@ -100,6 +106,8 @@ struct chaos_cfg_t
     // This can't be mixed within one object: writing a stable version on top of an
     // unstable one is rejected with EINVAL, and a pool is always one or the other
     bool instant_writes;
+    // Write tombstones instead of plain deletes (only the heap store supports them)
+    bool tombstones = false;
 };
 
 // Extra diagnostics for a deadlock, only available in the new implementation
@@ -148,6 +156,9 @@ struct obj_model_t
     // The bitmap is opaque to the blockstore but it travels with the entry through
     // compaction, recovery and rollbacks just like the data does
     std::map<uint64_t, uint8_t> bmp;
+    // Sequence number -> the op was a versioned tombstone (vs a plain delete).
+    // A tombstone pins the version floor: writes must continue above it
+    std::map<uint64_t, bool> tomb;
 };
 
 struct pending_t
@@ -182,9 +193,9 @@ struct chaos_t
     disk_mock_t *data_disk = NULL, *meta_disk = NULL;
     BS *bs = NULL;
     obj_model_t objs[OBJ_COUNT];
-    uint64_t crashes = 0, restarts = 0, writes = 0, deletes = 0, syncs = 0, stabilizes = 0;
+    uint64_t crashes = 0, restarts = 0, writes = 0, deletes = 0, tombstones = 0, syncs = 0, stabilizes = 0;
     uint64_t rollbacks = 0, refused_writes = 0, checked_reads = 0, step_no = 0;
-    bool use_fsync = false, instant_writes = false;
+    bool use_fsync = false, instant_writes = false, enable_tombstones = false;
     uint64_t seq_id = 0;
     bool trace = false;
 
@@ -201,6 +212,8 @@ struct chaos_t
     {
         use_fsync = cfg.use_fsync;
         instant_writes = cfg.instant_writes;
+        enable_tombstones = cfg.tombstones ||
+            (tomb_given && strcmp(cfg.impl, "v1") != 0);
         config["data_device"] = "./test_data.bin";
         config["data_device_size"] = "268435456";
         config["data_device_sect"] = "4096";
@@ -454,6 +467,29 @@ struct chaos_t
         return submit(p);
     }
 
+    // A tombstone is a delete that keeps its version visible in listings until
+    // it's swept. The model records it exactly like a deletion (empty content)
+    pending_t *submit_tombstone(int obj)
+    {
+        auto & m = objs[obj];
+        auto *p = new pending_t();
+        p->obj = obj;
+        p->touched.push_back(obj);
+        p->version = ++m.submitted;
+        p->bs_version = m.next_version++;
+        p->op.opcode = BS_OP_TOMBSTONE;
+        p->op.oid = oid(obj);
+        p->op.version = p->bs_version;
+        p->op.offset = 0;
+        p->op.len = 0;
+        p->op.buf = NULL;
+        p->on_success = [this, obj]() { written(obj); };
+        tombstones++;
+        if (trace)
+            printf("tombstone %jx:%jx v%ju", p->op.oid.inode, p->op.oid.stripe, p->bs_version);
+        return submit(p);
+    }
+
     pending_t *submit_sync()
     {
         auto *p = new pending_t();
@@ -505,8 +541,11 @@ struct chaos_t
         auto & m = objs[obj];
         if (m.content.at(m.acked).empty())
         {
-            // The object is gone, so the next write starts numbering over again
-            m.next_version = 1;
+            // The object is gone. A plain delete lets numbering restart from 1;
+            // a tombstone pins its version: the store refuses to write at or below a
+            // recorded deletion until the phase 2 sweep clears it
+            auto kit = m.tomb.find(m.acked);
+            m.next_version = kit != m.tomb.end() && kit->second ? m.ver.at(m.acked) + 1 : 1;
             m.can_rollback = false;
             m.deleted_upto = m.acked;
             to_stabilize.erase(obj);
@@ -560,6 +599,7 @@ struct chaos_t
     {
         const uint32_t w[ACT_COUNT] = {
             probs.crash, probs.restart, probs.write, probs.del,
+            enable_tombstones ? probs.tomb : 0,
             probs.read, probs.sync, probs.stabilize, probs.rollback, probs.wait,
         };
         uint64_t total = 0;
@@ -598,6 +638,7 @@ struct chaos_t
             {
             case ACT_WRITE:     submitted = try_write(false); break;
             case ACT_DELETE:    submitted = try_write(true); break;
+            case ACT_TOMBSTONE: submitted = try_tombstone(); break;
             case ACT_READ:      submitted = try_read(); break;
             case ACT_SYNC:      submitted = try_sync(); break;
             case ACT_STABILIZE: submitted = try_stabilize(); break;
@@ -664,6 +705,16 @@ struct chaos_t
             submit_delete(obj);
         else
             submit_write(obj);
+        return true;
+    }
+
+    bool try_tombstone()
+    {
+        auto cand = free_objects(true);
+        if (!cand.size())
+            return false;
+        int obj = cand[rnd(0, cand.size()-1)];
+        submit_tombstone(obj);
         return true;
     }
 
@@ -764,6 +815,7 @@ struct chaos_t
                 {
                     m.ver.erase(m.content.rbegin()->first);
                     m.bmp.erase(m.content.rbegin()->first);
+                    m.tomb.erase(m.content.rbegin()->first);
                     m.content.erase(std::prev(m.content.end()));
                 }
                 m.acked = m.synced = m.durable;
@@ -851,7 +903,7 @@ struct chaos_t
             return;
         }
         bool is_write = p->op.opcode == BS_OP_WRITE || p->op.opcode == BS_OP_WRITE_STABLE ||
-            p->op.opcode == BS_OP_DELETE;
+            p->op.opcode == BS_OP_DELETE || p->op.opcode == BS_OP_TOMBSTONE;
         bool ok = p->done && (p->op.opcode == BS_OP_WRITE || p->op.opcode == BS_OP_WRITE_STABLE
             ? p->op.retval == (int)p->op.len : p->op.retval == 0);
         if (p->done && !ok)
@@ -888,7 +940,8 @@ struct chaos_t
             auto & m = objs[p->obj];
             m.content[p->version] = p->content;
             m.ver[p->version] = p->bs_version;
-            if (p->op.opcode != BS_OP_DELETE)
+            m.tomb[p->version] = p->op.opcode == BS_OP_TOMBSTONE;
+            if (p->op.opcode != BS_OP_DELETE && p->op.opcode != BS_OP_TOMBSTONE)
                 m.bmp[p->version] = bitmap_byte(p->obj, p->bs_version);
             if (ok)
                 m.acked = p->version;
@@ -900,6 +953,7 @@ struct chaos_t
     static const char *op_name(pending_t *p)
     {
         return p->op.opcode == BS_OP_DELETE ? "delete"
+            : p->op.opcode == BS_OP_TOMBSTONE ? "tombstone"
             : p->op.opcode == BS_OP_SYNC ? "sync"
             : p->op.opcode == BS_OP_STABLE ? "stabilize"
             : p->op.opcode == BS_OP_ROLLBACK ? "rollback"
@@ -987,7 +1041,8 @@ struct chaos_t
         uint64_t offset = p->op.offset, len = p->op.len;
         if (!exists(obj))
         {
-            if (p->op.retval != -ENOENT)
+            // bare absence is -ENOENT, recorded absence (tombstone head) is -ENODATA
+            if (p->op.retval != -ENOENT && p->op.retval != -ENODATA)
             {
                 fprintf(stderr, "read of %s object %d returned retval=%jd\n",
                     m.acked ? "deleted" : "never-written", obj, (int64_t)p->op.retval);
@@ -1111,7 +1166,7 @@ struct chaos_t
         int retval = 0;
         auto got = read_object(obj, &retval);
         bool exists = retval == OBJ_SIZE;
-        if (!exists && retval != -ENOENT)
+        if (!exists && retval != -ENOENT && retval != -ENODATA)
         {
             fprintf(stderr, "read of object %d after %s failed with retval=%d "
                 "(torn data committed?)\n", obj, what, retval);
@@ -1155,9 +1210,9 @@ struct chaos_t
                 m.acked = m.synced = m.submitted;
                 m.can_rollback = false;
                 m.deleted_upto = 0;
-                // Continue numbering above whatever the store came back with, or start
-                // over from 1 if the object is gone
-                m.next_version = exists ? last_read_version+1 : 1;
+                // Continue numbering above whatever the store came back with - a read
+                // over a tombstone reports its version, so the floor survives restart
+                m.next_version = last_read_version + 1;
                 return;
             }
         }
@@ -1168,7 +1223,8 @@ struct chaos_t
             m.content.clear();
             m.ver.clear();
             m.bmp.clear();
-            m.next_version = 1;
+            m.tomb.clear();
+            m.next_version = last_read_version + 1;
             m.can_rollback = false;
             m.deleted_upto = 0;
             return;
@@ -1209,19 +1265,21 @@ struct chaos_t
 template<class BS>
 static void run_impl(const chaos_cfg_t & cfg, int meta_format, uint32_t seed, uint64_t steps, bool trace)
 {
-    printf("\n-- chaos %s seed=%u steps=%ju fsync=%d csum_block=%s writes=%s\n",
+    printf("\n-- chaos %s seed=%u steps=%ju fsync=%d csum_block=%s writes=%s%s\n",
         cfg.impl, seed, steps, cfg.use_fsync ? 1 : 0,
         cfg.csum_block ? std::to_string(cfg.csum_block).c_str() : "none",
-        cfg.instant_writes ? "instant" : "two-phase");
+        cfg.instant_writes ? "instant" : "two-phase",
+        (cfg.tombstones || (tomb_given && strcmp(cfg.impl, "v1") != 0)) ? " tombstones" : "");
     chaos_t<BS> t;
     t.configure(cfg, meta_format);
     t.trace = trace;
     t.create(seed);
     t.run(steps);
-    printf("OK: %ju writes (%ju refused with EAGAIN), %ju deletes, %ju syncs, %ju stabilizes, "
-        "%ju rollbacks, %ju crashes, %ju clean restarts, %ju verified reads, %ju disk ops\n",
-        t.writes, t.refused_writes, t.deletes, t.syncs, t.stabilizes, t.rollbacks, t.crashes,
-        t.restarts, t.checked_reads, t.data_disk->completed_ops);
+    printf("OK: %ju writes (%ju refused with EAGAIN), %ju deletes, %ju tombstones, %ju syncs, "
+        "%ju stabilizes, %ju rollbacks, %ju crashes, %ju clean restarts, %ju verified reads, "
+        "%ju disk ops\n",
+        t.writes, t.refused_writes, t.deletes, t.tombstones, t.syncs, t.stabilizes, t.rollbacks,
+        t.crashes, t.restarts, t.checked_reads, t.data_disk->completed_ops);
 }
 
 // Both implementations, both commit modes, and checksum blocks equal to and larger than
@@ -1252,6 +1310,12 @@ static const chaos_cfg_t configs[] = {
     { .impl = "v1", .use_fsync = true , .csum_block = 0    , .instant_writes = true },
     { .impl = "v1", .use_fsync = true , .csum_block = 4096 , .instant_writes = true },
     { .impl = "v1", .use_fsync = true , .csum_block = 16384, .instant_writes = true },
+    // The same matrix plus tombstones on the heap store: a versioned delete that
+    // survives compaction and is visible in listings until it's swept
+    { .impl = "v2", .use_fsync = false, .csum_block = 4096 , .instant_writes = false, .tombstones = true },
+    { .impl = "v2", .use_fsync = true , .csum_block = 4096 , .instant_writes = false, .tombstones = true },
+    { .impl = "v2", .use_fsync = false, .csum_block = 4096 , .instant_writes = true , .tombstones = true },
+    { .impl = "v2", .use_fsync = true , .csum_block = 4096 , .instant_writes = true , .tombstones = true },
 };
 
 static void run_one(const chaos_cfg_t & cfg, uint32_t seed, uint64_t steps, bool trace)
@@ -1292,6 +1356,8 @@ static const char *help_text =
     "  --p-wait <n>        Submit nothing, just let the simulation run (default %u)\n"
     "  --p-write <n>       Write a random range of a random object (default %u)\n"
     "  --p-delete <n>      Delete an existing object (default %u)\n"
+    "  --p-tombstone <n>   Write a tombstone over an existing object instead of deleting\n"
+    "                      it (default %u; only on configurations that support it)\n"
     "  --p-read <n>        Read back and verify a random object (default %u)\n"
     "  --p-sync <n>        Sync (default %u)\n"
     "  --p-stabilize <n>   Commit whatever became stabilizable (default %u)\n"
@@ -1307,7 +1373,7 @@ static void print_help(int cfg_count, int default_seeds, int default_fixed, int 
 {
     chaos_probs_t d;
     printf(help_text, default_seeds, default_fixed, default_random, default_steps, d.max_inflight,
-        d.wait, d.write, d.del, d.read, d.sync, d.stabilize, d.rollback, d.restart, d.crash,
+        d.wait, d.write, d.del, d.tomb, d.read, d.sync, d.stabilize, d.rollback, d.restart, d.crash,
         d.full_read, cfg_count);
     for (int i = 0; i < cfg_count; i++)
         printf("  %2d: %s, fsync=%d, csum_block=%s, writes=%s\n", i, configs[i].impl,
@@ -1421,6 +1487,7 @@ int main(int narg, char *args[])
         else if (!strcmp(opt, "--p-wait"))       { take(v); probs.wait = (uint32_t)v; }
         else if (!strcmp(opt, "--p-write"))      { take(v); probs.write = (uint32_t)v; }
         else if (!strcmp(opt, "--p-delete"))     { take(v); probs.del = (uint32_t)v; }
+        else if (!strcmp(opt, "--p-tombstone"))  { take(v); probs.tomb = (uint32_t)v; tomb_given = true; }
         else if (!strcmp(opt, "--p-read"))       { take(v); probs.read = (uint32_t)v; }
         else if (!strcmp(opt, "--p-sync"))       { take(v); probs.sync = (uint32_t)v; }
         else if (!strcmp(opt, "--p-stabilize"))  { take(v); probs.stabilize = (uint32_t)v; }

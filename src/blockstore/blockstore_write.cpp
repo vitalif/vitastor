@@ -124,17 +124,66 @@ int blockstore_impl_t::dequeue_write(blockstore_op_t *op)
     PRIV(op)->modified_block = UINT32_MAX;
     PRIV(op)->write_type = 0;
     heap_entry_t *obj = heap->read_entry(op->oid);
-    if (op->opcode == BS_OP_DELETE)
+    if (op->opcode == BS_OP_TOMBSTONE)
+    {
+        // Record the absence of the object as a versioned record
+        // (even of a non-existing object)
+        if (!op->version && (!obj || heap->is_absent(obj)))
+        {
+            // An auto-versioned tombstone can't record anything new
+            op->retval = 0;
+            op->version = obj ? obj->version : 0;
+            FINISH_OP(op);
+            return 2;
+        }
+        uint64_t version = op->version ? op->version : obj->version + 1;
+        if (obj && obj->version >= version)
+        {
+            // A tombstone above the requested version is already OK
+            if (obj->type() == BS_HEAP_DELETE && obj->version != 0)
+            {
+                op->retval = 0;
+                op->version = obj->version;
+            }
+            else
+            {
+                // The version is occupied by data
+                op->retval = -EEXIST;
+            }
+            FINISH_OP(op);
+            return 2;
+        }
+        PRIV(op)->write_type = BS_HEAP_DELETE;
+        BS_SUBMIT_CHECK_SQES(1);
+        int res = heap->add_tombstone(op->oid, obj, version, &PRIV(op)->modified_block);
+        assert(res != EAGAIN);
+        if (res == ENOSPC)
+            goto enospc;
+        assert(res == 0);
+        prepare_meta_block_write(PRIV(op)->modified_block);
+        PRIV(op)->pending_ops++;
+        PRIV(op)->op_state = 5;
+        op->version = version;
+        write_iodepth++;
+    }
+    else if (op->opcode == BS_OP_DELETE)
     {
         // Delete
         // An absent chain (deleted or fully rolled back) is already "not there"
-        if (!obj || heap->is_absent(obj))
+        if (!obj || heap->is_absent(obj, true))
         {
-            // Already deleted
             op->retval = 0;
             FINISH_OP(op);
             return 2;
         }
+        if (op->version && obj->version > op->version)
+        {
+            // Double-check for tombstone removal - do not delete if the object is recreated
+            op->retval = 0;
+            FINISH_OP(op);
+            return 2;
+        }
+        // A DELETE over a versioned tombstone sweeps it (phase 2 of deletion)
         PRIV(op)->write_type = BS_HEAP_DELETE;
         BS_SUBMIT_CHECK_SQES(1);
         int res = heap->add_delete(obj, &PRIV(op)->modified_block);

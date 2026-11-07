@@ -34,7 +34,8 @@
 #define BS_OP_DELETE 6
 #define BS_OP_LIST 7
 #define BS_OP_ROLLBACK 8
-#define BS_OP_MAX 8
+#define BS_OP_TOMBSTONE 9
+#define BS_OP_MAX 9
 
 #define BS_OP_PRIVATE_DATA_SIZE 256
 
@@ -77,6 +78,7 @@ Output:
 - retval = number of bytes actually read/written or negative error number
   -EINVAL = invalid input parameters
   -ENOENT = requested object/version does not exist for reads
+  -ENODATA = requested object/version is a tombstone
   -EEXIST = requested version to write already exists
   -ENOSPC = no space left in the store for writes
   -EAGAIN = temporary failure, operation should be retried (notably, writes may be retried
@@ -90,11 +92,36 @@ Delete an object.
 
 Input:
 - oid = requested object
-- version = requested version. Treated the same as with BS_OP_WRITE
+- version = requested version. Treated the same as with BS_OP_WRITE, except that a delete
+  is guarded: if the object's current head version is greater than `version`, the object
+  was recreated above this delete and it's skipped (retval = 0). version = 0 means an
+  unconditional delete
 
 Output:
 - retval = 0 or negative error number (-EINVAL, -EAGAIN)
 - version = the version actually written (delete is initially written as an object version)
+
+## BS_OP_TOMBSTONE
+
+Write a versioned deletion marker (tombstone): an object version that records the object
+as DELETED as of `version`. Unlike BS_OP_DELETE, which is physically removed from the
+index once all older versions are garbage, a tombstone persists and is reported by
+BS_OP_LIST in a dedicated tombstone section, so that "deleted" can be told apart from
+"lost" after peering. Like a delete, a tombstone is stable immediately, it erases all
+older versions of the object (they become garbage), and reads over it return -ENODATA.
+A versioned tombstone is never removed by compaction; it is only erased by a newer
+write or a newer tombstone over the same object.
+
+Input:
+- oid = requested object
+- version = tombstone version. 0 = assign head_version + 1 automatically.
+  A tombstone may only be written over a version strictly lower than itself; writing
+  over an absent object (already deleted) is a no-op success, writing version <= the
+  version already present returns -EEXIST for data heads.
+
+Output:
+- retval = 0, -EEXIST or negative error number (-EINVAL, -EAGAIN, -ENOSPC)
+- version = the tombstone version actually written
 
 ## BS_OP_SYNC
 
@@ -138,6 +165,12 @@ Output:
 - version = stable obj_ver_id count
 - buf = obj_ver_id array allocated by the blockstore. Stable versions come first.
   You must free it yourself after usage with free().
+- tombstone_count = number of trailing obj_ver_id entries which are versioned tombstones
+  (deleted markers). The reply layout is [stable][unstable][tombstones]: entries in
+  buf[retval-tombstone_count .. retval) are tombstones. When list_stable_limit is set,
+  the page ends at its last stable oid: unstable and tombstone entries beyond it are
+  cut, so a limited listing may omit tombstones. Consumers that must see every
+  tombstone (peering) have to list without a limit.
   Output includes all objects for which (((inode + stripe / <PG alignment>) % <PG count>) == <PG number>).
 
 */
@@ -169,6 +202,8 @@ struct __attribute__ ((visibility("default"))) blockstore_op_t
             uint32_t list_stable_limit;
         };
     };
+    // BS_OP_LIST output: count of trailing tombstone entries (see BS_OP_LIST docs)
+    uint64_t tombstone_count = 0;
     uint8_t *buf = NULL;
     uint8_t *bitmap = NULL;
     int64_t retval = 0;
@@ -238,4 +273,7 @@ public:
     virtual uint64_t get_live_memory() = 0;
     virtual uint64_t get_garbage_entries() = 0;
     virtual uint64_t get_garbage_memory() = 0;
+
+    // Whether this store persists tombstones (BS_OP_TOMBSTONE), enabling two-phase deletes
+    virtual bool supports_tombstones() { return false; }
 };

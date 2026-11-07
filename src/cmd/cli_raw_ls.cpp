@@ -156,21 +156,25 @@ struct cli_raw_ls_t
                 }
                 else
                 {
-                    for (uint64_t i = 0; i < op->reply.hdr.retval; i++)
+                    uint64_t n_tomb = op->reply.sec_list.tombstone_count;
+                    uint64_t total = op->reply.hdr.retval;
+                    for (uint64_t i = 0; i < total; i++)
                     {
                         auto & ov = ((obj_ver_id*)op->buf)[i];
+                        bool is_tomb = n_tomb > 0 && i >= total - n_tomb;
+                        bool is_stable = i < op->reply.sec_list.stable_count;
                         if (parent->json_output)
                         {
-                            printf("%s{\"osd\":%ju,\"inode\":\"0x%jx\",\"stripe\":\"0x%jx\",\"version\":%ju,\"stable\":%s}",
+                            printf("%s{\"osd\":%ju,\"inode\":\"0x%jx\",\"stripe\":\"0x%jx\",\"version\":%ju,\"stable\":%s,\"tombstone\":%s}",
                                 first ? "" : ",\n", osd_num, ov.oid.inode, ov.oid.stripe, ov.version,
-                                i < op->reply.sec_list.stable_count ? "true" : "false");
+                                is_stable ? "true" : "false", is_tomb ? "true" : "false");
                             first = false;
                         }
                         else
                         {
                             printf("OSD %ju - %jx:%jx v%ju%s\n",
                                 osd_num, ov.oid.inode, ov.oid.stripe, ov.version,
-                                i < op->reply.sec_list.stable_count ? " stable" : "");
+                                is_tomb ? " tombstone" : (is_stable ? " stable" : ""));
                         }
                     }
                 }

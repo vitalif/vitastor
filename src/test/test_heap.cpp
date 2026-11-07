@@ -2448,19 +2448,19 @@ void test_reshard_list()
         _test_small_write(heap, dsk, 2, 0x60000, 3, 4096, 4096, 0, false, buffer_area.data()+4096, false);
 
         obj_ver_id *listing = NULL;
-        size_t stable_count = 0, unstable_count = 0;
+        size_t stable_count = 0, unstable_count = 0, tombstone_count = 0;
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(0, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == EINVAL);
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(2, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(2, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == EINVAL);
         res = heap.list_objects(2, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == EINVAL);
 
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, UINT64_MAX), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, UINT64_MAX), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 4);
         assert(unstable_count == 2);
@@ -2468,7 +2468,7 @@ void test_reshard_list()
         listing = NULL;
 
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 3);
         assert(unstable_count == 0);
@@ -2485,10 +2485,10 @@ void test_reshard_list()
         assert(!heap.read_entry((object_id){ .inode = INODE_WITH_POOL(1, 2), .stripe = 0x80000 }));
 
         res = heap.list_objects(3, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == EINVAL);
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 2);
         assert(unstable_count == 0);
@@ -2496,7 +2496,7 @@ void test_reshard_list()
         listing = NULL;
 
         res = heap.list_objects(2, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, UINT64_MAX), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, UINT64_MAX), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 2);
         assert(unstable_count == 2);
@@ -2523,9 +2523,9 @@ void test_reshard_chunked()
             _test_big_write(heap, dsk, 1, i*0x20000, 1, i*0x20000, true, 0, 0, buffer_area.data());
 
         obj_ver_id *listing = NULL;
-        size_t stable_count = 0, unstable_count = 0;
+        size_t stable_count = 0, unstable_count = 0, tombstone_count = 0;
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, UINT64_MAX), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, UINT64_MAX), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 30);
         assert(unstable_count == 0);
@@ -2540,7 +2540,7 @@ void test_reshard_chunked()
         assert(!heap.reshard_check(1, 2, 0x20000));
 
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 0);
         assert(unstable_count == 0);
@@ -2558,7 +2558,7 @@ void test_reshard_chunked()
         assert(heap.reshard_check(1, 2, 0x20000));
 
         res = heap.list_objects(1, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 15);
         assert(unstable_count == 0);
@@ -2566,7 +2566,7 @@ void test_reshard_chunked()
         listing = NULL;
 
         res = heap.list_objects(2, (object_id){ .inode = INODE_WITH_POOL(1, 1) },
-            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count);
+            (object_id){ .inode = INODE_WITH_POOL(1, 1), .stripe = UINT64_MAX }, &listing, &stable_count, &unstable_count, &tombstone_count);
         assert(res == 0);
         assert(stable_count == 15);
         assert(unstable_count == 0);

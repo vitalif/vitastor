@@ -71,6 +71,8 @@ class blockstore_impl_t: public blockstore_i
 public:
     blockstore_disk_t dsk;
 
+    virtual bool supports_tombstones() { return true; }
+
     /******* OPTIONS *******/
     bool readonly = false;
     // Enable if you want every operation to be executed with an "implicit fsync"

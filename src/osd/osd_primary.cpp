@@ -134,6 +134,7 @@ bool osd_t::prepare_primary_rw(osd_op_t *cur_op)
                 : 0);
         }
     }
+    uint64_t carve_pg_size = pg_it == pgs.end() ? 0 : pg_it->second.pg_size;
     osd_primary_op_data_t *op_data = (osd_primary_op_data_t*)calloc_or_die(
         // Allocate:
         // - op_data
@@ -148,7 +149,7 @@ bool osd_t::prepare_primary_rw(osd_op_t *cur_op)
             // - bitmap buffers for chained read
             stripe_count * clean_entry_bitmap_size +
             // - 'missing' flags for chained reads
-            (pool_cfg.scheme == POOL_SCHEME_REPLICATED ? 0 : pg_it->second.pg_size)
+            (pool_cfg.scheme == POOL_SCHEME_REPLICATED ? 0 : carve_pg_size)
         )
     );
     void *data_buf = (uint8_t*)op_data + sizeof(osd_primary_op_data_t);
@@ -215,7 +216,7 @@ bool osd_t::prepare_primary_rw(osd_op_t *cur_op)
 
 osd_num_t* osd_t::get_object_osd_set(pg_t &pg, object_id &oid, pg_osd_set_state_t **object_state)
 {
-    if (!(pg.state & (PG_HAS_INCOMPLETE | PG_HAS_DEGRADED | PG_HAS_MISPLACED | PG_HAS_INCONSISTENT)))
+    if (!(pg.state & (PG_HAS_INCOMPLETE | PG_HAS_DEGRADED | PG_HAS_MISPLACED | PG_HAS_INCONSISTENT | PG_HAS_TOMB)))
     {
         *object_state = NULL;
         return pg.cur_set.data();
@@ -240,6 +241,12 @@ osd_num_t* osd_t::get_object_osd_set(pg_t &pg, object_id &oid, pg_osd_set_state_
     }
     st_it = pg.misplaced_objects.find(oid);
     if (st_it != pg.misplaced_objects.end())
+    {
+        *object_state = st_it->second;
+        return st_it->second->read_target.data();
+    }
+    st_it = pg.tomb_objects.find(oid);
+    if (st_it != pg.tomb_objects.end())
     {
         *object_state = st_it->second;
         return st_it->second->read_target.data();
@@ -293,22 +300,6 @@ void osd_t::continue_primary_read(osd_op_t *cur_op)
 resume_0:
     cur_op->reply.rw.bitmap_len = 0;
     {
-        // Reset read ranges. On a retry we can come here with read ranges left on
-        // parity stripes by extend_missing_stripes() of the previous attempt -
-        // submit_primary_subops() would then send subops for them while
-        // alloc_read_buffer() only assigns buffers for ranges set below,
-        // making those subops write into a freed buffer.
-        for (int role = 0; role < op_data->stripe_count; role++)
-        {
-            op_data->stripes[role].read_start = 0;
-            op_data->stripes[role].read_end = 0;
-            op_data->stripes[role].missing = false;
-            // A retry must not carry error marks of the previous attempt: a stale
-            // not_exists would erase a chunk from the object set that answered fine now
-            op_data->stripes[role].read_error = false;
-            op_data->stripes[role].not_exists = false;
-            op_data->stripes[role].osd_num = 0;
-        }
         // OP_DATA_DEGRADED may be left from a previous degraded attempt, and
         // OP_DATA_ENOENT_OK is decided again below from the current object state
         op_data->flags &= ~(uint32_t)(OP_DATA_DEGRADED | OP_DATA_ENOENT_OK);
@@ -338,6 +329,7 @@ resume_0:
             auto vo_it = pg->ver_override.find(op_data->oid);
             op_data->target_ver = vo_it != pg->ver_override.end() ? vo_it->second : UINT64_MAX;
             // PG may have degraded or misplaced objects
+            pg_osd_set_state_t *old_state = op_data->object_state;
             op_data->prev_set = get_object_osd_set(*pg, op_data->oid, &op_data->object_state);
         }
         else
@@ -349,7 +341,26 @@ resume_0:
         {
             op_data->flags |= OP_DATA_ENOENT_OK;
         }
-        if (!pg || pg->state == PG_ACTIVE || pg->scheme == POOL_SCHEME_REPLICATED)
+        if (op_data->object_state && (op_data->object_state->state & OBJ_TOMB))
+        {
+            // Tombstone - reply with zeros
+            assert(!cur_op->buf);
+            cur_op->buf = alloc_read_buffer(op_data->stripes, pg ? pg->pg_data_size : 1, 0);
+            for (int role = 0; role < op_data->stripe_count; role++)
+            {
+                osd_rmw_stripe_t *st = &op_data->stripes[role];
+                if (st->read_buf && st->read_start < st->read_end)
+                    memset(st->read_buf, 0, st->read_end - st->read_start);
+            }
+            op_data->fact_ver = 0;
+            cur_op->reply.rw.version = 0;
+            cur_op->reply.rw.bitmap_len = (pg ? pg->pg_data_size : 1) * clean_entry_bitmap_size;
+            cur_op->bitmap = op_data->stripes[0].bmp_buf;
+            cur_op->iov.push_back(cur_op->buf, cur_op->req.rw.len);
+            finish_read_op(cur_op, cur_op->req.rw.len);
+            return;
+        }
+        else if (!pg || pg->state == PG_ACTIVE || pg->scheme == POOL_SCHEME_REPLICATED)
         {
             // Fast happy-path
             if (pg && pg->scheme == POOL_SCHEME_REPLICATED &&
@@ -407,6 +418,7 @@ resume_2:
             {
                 free(cur_op->buf);
                 cur_op->buf = NULL;
+                // Retry in resume_3 after waiting
                 op_data->st = 3;
                 pg->write_queue.emplace(op_data->oid, cur_op);
                 return;
@@ -418,7 +430,8 @@ resume_2:
             {
                 free(cur_op->buf);
                 cur_op->buf = NULL;
-                goto resume_0;
+                // Retry
+                goto resume_3;
             }
         }
         finish_read_op(cur_op, op_data->errcode);
@@ -458,8 +471,14 @@ resume_2:
     finish_read_op(cur_op, cur_op->req.rw.len);
     return;
 resume_3:
-    // The write/delete this read hit an ENOENT from is done and drained the queue
-    // to us; our entry is the head now and the read keeps it until it finishes
+    // Reset stripes except req_start/req_end, bmp_buf and roles (from prepare_primary_rw)
+    for (int role = 0; role < op_data->stripe_count; role++)
+    {
+        osd_rmw_stripe_t *st = &op_data->stripes[role];
+        st->read_buf = st->write_buf = NULL;
+        st->read_start = st->read_end = st->write_start = st->write_end = 0;
+        st->missing = st->read_error = st->not_exists = false;
+    }
     goto resume_0;
 }
 
@@ -748,7 +767,7 @@ pg_osd_set_state_t* osd_t::add_object_to_set(pg_t & pg, const object_id oid, con
             if ((pg.state & PG_HAS_DEGRADED) != (old_pg_state & PG_HAS_DEGRADED))
             {
                 // Restart recovery from degraded objects
-                recovery_last_degraded = true;
+                recovery_pick = 0;
                 recovery_last_pg = {};
                 recovery_last_oid = {};
             }
@@ -765,7 +784,8 @@ pg_osd_set_state_t* osd_t::add_object_to_set(pg_t & pg, const object_id oid, con
 }
 
 // Decrement pg_osd_set_state_t's object_count and change PG state accordingly
-bool osd_t::remove_object_from_state(object_id & oid, pg_osd_set_state_t **object_state, pg_t & pg, bool report)
+bool osd_t::remove_object_from_state(object_id & oid, pg_osd_set_state_t **object_state, pg_t & pg,
+    bool report)
 {
     if (!*object_state)
     {
@@ -782,7 +802,26 @@ bool osd_t::remove_object_from_state(object_id & oid, pg_osd_set_state_t **objec
         return false;
     }
     bool changed = false;
-    (*object_state)->object_count--;
+    bool erased = false;
+    auto unlink_map = [&](btree::btree_map<object_id, pg_osd_set_state_t*> & m,
+        uint64_t *osd_counter, uint64_t pg_bit, bool misplaced_cond)
+    {
+        auto it = m.find(oid);
+        if (it == m.end() || it->second != *object_state)
+        {
+            return;
+        }
+        m.erase(it);
+        (*osd_counter)--;
+        if (!erased)
+            (*object_state)->object_count--;
+        erased = true;
+        if (!m.size() && !(misplaced_cond && pg.copies_to_delete_after_sync.size()))
+        {
+            pg.state = pg.state & ~pg_bit;
+            changed = true;
+        }
+    };
     if ((*object_state)->state & OBJ_CORRUPTED)
     {
         this->corrupted_objects--;
@@ -793,50 +832,25 @@ bool osd_t::remove_object_from_state(object_id & oid, pg_osd_set_state_t **objec
             changed = true;
         }
     }
-    if ((*object_state)->state & OBJ_INCONSISTENT)
+    if ((*object_state)->state & OBJ_TOMB)
     {
-        this->inconsistent_objects--;
-        pg.inconsistent_objects.erase(oid);
-        if (!pg.inconsistent_objects.size())
-        {
-            pg.state = pg.state & ~PG_HAS_INCONSISTENT;
-            changed = true;
-        }
+        // Object is not a tombstone anymore so we don't care about its unsynced delete
+        pg.unsynced_deletes.erase(oid);
     }
-    else if ((*object_state)->state & OBJ_INCOMPLETE)
-    {
-        // Successful write means that object is not incomplete anymore
-        this->incomplete_objects--;
-        pg.incomplete_objects.erase(oid);
-        if (!pg.incomplete_objects.size())
-        {
-            pg.state = pg.state & ~PG_HAS_INCOMPLETE;
-            changed = true;
-        }
-    }
-    else if ((*object_state)->state & OBJ_DEGRADED)
-    {
-        this->degraded_objects--;
-        pg.degraded_objects.erase(oid);
-        if (!pg.degraded_objects.size())
-        {
-            pg.state = pg.state & ~PG_HAS_DEGRADED;
-            changed = true;
-        }
-    }
-    else if ((*object_state)->state & OBJ_MISPLACED)
-    {
-        this->misplaced_objects--;
-        pg.misplaced_objects.erase(oid);
-        if (!pg.misplaced_objects.size() && !pg.copies_to_delete_after_sync.size())
-        {
-            pg.state = pg.state & ~PG_HAS_MISPLACED;
-            changed = true;
-        }
-    }
-    else
+    unlink_map(pg.inconsistent_objects, &inconsistent_objects, PG_HAS_INCONSISTENT, false);
+    unlink_map(pg.incomplete_objects, &incomplete_objects, PG_HAS_INCOMPLETE, false);
+    unlink_map(pg.degraded_objects, &degraded_objects, PG_HAS_DEGRADED, false);
+    unlink_map(pg.misplaced_objects, &misplaced_objects, PG_HAS_MISPLACED, true);
+    unlink_map(pg.tomb_objects, &tombstone_objects, PG_HAS_TOMB, false);
+    if (!((*object_state)->state & (OBJ_INCONSISTENT | OBJ_INCOMPLETE | OBJ_DEGRADED | OBJ_MISPLACED | OBJ_TOMB)))
     {
         throw std::runtime_error("BUG: Invalid object state: "+std::to_string((*object_state)->state));
+    }
+    if (!erased)
+    {
+        // The entry is not registered in any map (a corrupted-only object):
+        // it still occupied a slot in the shared state entry
+        (*object_state)->object_count--;
     }
     if (changed && immediate_commit != IMMEDIATE_ALL)
     {
@@ -906,201 +920,58 @@ void osd_t::remove_stabilize_refs(obj_ver_id *unstable_writes, int count)
     }
 }
 
-// Delete supersedes the whole version chain below it. Forget the object in the global
-// unstable write set, then wait while some dispatched SYNC still has it in its snapshot.
-// Forgotten entries are not restored on a failed delete: failures repeer the PG.
-bool osd_t::delete_purge_unstable(osd_op_t *cur_op)
+// Version allocation with epoch support for writes and tombstones
+void osd_t::alloc_write_ver(pg_t & pg, osd_primary_op_data_t *op_data)
 {
-    osd_primary_op_data_t *op_data = cur_op->op_data;
-    uint64_t base_stripe = op_data->oid.stripe & ~STRIPE_MASK;
-    // A delete can't be the head of the write queue without a PG
-    pg_t & pg = *op_data->pg;
-    for (auto & chunk: pg.cur_loc_set)
+    op_data->orig_ver = op_data->fact_ver;
+    uint64_t eff_ver = op_data->fact_ver;
+    auto dwm = pg.del_version.find(op_data->oid);
+    if (dwm != pg.del_version.end() && dwm->second.ver > eff_ver)
+        eff_ver = dwm->second.ver;
+    if ((eff_ver >> (64-PG_EPOCH_BITS)) < pg.epoch)
     {
-        object_id chunk_oid = {
-            .inode = op_data->oid.inode,
-            .stripe = base_stripe | (pg.scheme != POOL_SCHEME_REPLICATED ? (uint64_t)chunk.role : 0),
-        };
-        auto it = unstable_writes.find((osd_object_id_t){ .osd_num = chunk.osd_num, .oid = chunk_oid });
-        if (it == unstable_writes.end())
-            continue;
-        unstable_writes.erase(it);
+        op_data->target_ver = ((uint64_t)pg.epoch << (64-PG_EPOCH_BITS)) | 1;
     }
-    object_id ref_key = {
-        .inode = op_data->oid.inode,
-        .stripe = op_data->oid.stripe & ~STRIPE_MASK,
-    };
-    auto stab_it = stabilize_refs.find(ref_key);
-    if (stab_it != stabilize_refs.end())
+    else
     {
-        // A SYNC may be about to stabilize this object (SEC_STABILIZE can be requeued by the
-        // blockstore on EBUSY and overtake SEC_DELETE), so wait until the object leaves the
-        // snapshot. Deletes are serialized in write_queue, the wait is bounded
-        stab_it->second.waiting_op = cur_op;
-        return false;
+        if ((eff_ver & (((uint64_t)1 << (64-PG_EPOCH_BITS)) - 1)) == (((uint64_t)1 << (64-PG_EPOCH_BITS)) - 1))
+        {
+            assert(pg.epoch != (((uint64_t)1 << PG_EPOCH_BITS)-1));
+            pg.epoch++;
+        }
+        op_data->target_ver = eff_ver + 1;
     }
-    return true;
 }
 
-void osd_t::continue_primary_del(osd_op_t *cur_op)
+// Publish a bumped epoch; true means the op must park on PG_EPOCH_WAIT_STATE
+bool osd_t::report_epoch(pg_t & pg)
 {
-    if (!cur_op->op_data && !prepare_primary_rw(cur_op))
+    if (pg.epoch > pg.reported_epoch)
     {
-        return;
-    }
-    osd_primary_op_data_t *op_data = cur_op->op_data;
-    auto & pg = *op_data->pg;
-    if (op_data->st == 1)      goto resume_1;
-    else if (op_data->st == 2) goto resume_2;
-    else if (op_data->st == 3) goto resume_3;
-    else if (op_data->st == 4) goto resume_4;
-    else if (op_data->st == 5) goto resume_5;
-    assert(op_data->st == 0);
-    if (!check_write_queue(cur_op, pg))
-    {
-        return;
-    }
-resume_1:
-    // Determine which OSDs contain this object and delete it
-    op_data->prev_set = get_object_osd_set(pg, op_data->oid, &op_data->object_state);
-    if (op_data->object_state)
-    {
-        op_data->object_state->ref_count++;
-    }
-    // Submit 1 read to determine the actual version number. ENOENT is a legal answer:
-    // the object may be already deleted (a repeated delete - the client's remedy for a
-    // delete that reported left_on_dead). fact_ver 0 then makes the delete a no-op
-    // success instead of failing the repeated delete forever
-    op_data->flags |= OP_DATA_ENOENT_OK;
-    submit_primary_subops(SUBMIT_RMW_READ, UINT64_MAX, op_data->prev_set, cur_op);
-    op_data->prev_set = NULL;
-resume_2:
-    if (op_data->n_subops > 0)
-    {
-        op_data->st = 2;
-        return;
-    }
-    op_data->flags &= ~OP_DATA_ENOENT_OK;
-resume_3:
-    if (op_data->errors > 0)
-    {
-        deref_object_state(pg, &op_data->object_state, true);
-        cur_op->reply.hdr.retval = op_data->errcode;
-        goto continue_others;
-    }
-    if (!(pg.state & PG_ACTIVE))
-    {
-        // FIXME: Move cleanup to op_data destructor
-        deref_object_state(pg, &op_data->object_state, true);
-        pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
-        return;
-    }
-    // Check CAS version
-    if (cur_op->req.rw.version && op_data->fact_ver != (cur_op->req.rw.version-1))
-    {
-        deref_object_state(pg, &op_data->object_state, true);
-        cur_op->reply.hdr.retval = -EINTR;
-        cur_op->reply.rw.version = op_data->fact_ver;
-        goto continue_others;
-    }
-    // If not already deleted:
-    if (op_data->fact_ver)
-    {
-        // Forget unstable writes of this object so that no next SYNC picks them up,
-        // then wait while some running SYNC still has the object in its stabilize
-        // snapshot. Purge and wait must stay atomic and must precede the SEC_DELETE
-        // dispatch: a SEC_STABILIZE requeued by the blockstore on EBUSY could
-        // otherwise overtake the delete and stabilize a version it removes
-        if (!delete_purge_unstable(cur_op))
+        if (pg.epoch > pg.reporting_epoch)
         {
-            return;
-        }
-        // Submit deletes
-        op_data->fact_ver++;
-        submit_primary_del_subops(cur_op, NULL, 0, op_data->object_state ? op_data->object_state->osd_set : pg.cur_loc_set);
-resume_4:
-        if (op_data->n_subops > 0)
-        {
-            op_data->st = 4;
-            return;
-        }
-resume_5:
-        if (op_data->errors > 0)
-        {
-            pg.ver_override.erase(op_data->oid);
-            deref_object_state(pg, &op_data->object_state, true);
-            cur_op->reply.hdr.retval = op_data->errcode;
-            goto continue_others;
-        }
-        if (!(pg.state & PG_ACTIVE))
-        {
-            pg.ver_override.erase(op_data->oid);
-            deref_object_state(pg, &op_data->object_state, true);
-            pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
-            return;
-        }
-        // Remove version override
-        pg.ver_override.erase(op_data->oid);
-        // Mark PG and OSDs as dirty
-        for (auto & chunk: (op_data->object_state ? op_data->object_state->osd_set : pg.cur_loc_set))
-        {
-            this->dirty_osds.insert(chunk.osd_num);
-        }
-        // Adjust PG stats after "instant stabilize", because we need object_state above
-        if (!op_data->object_state)
-        {
-            pg.clean_count--;
-        }
-        else
-        {
-            remove_object_from_state(op_data->oid, &op_data->object_state, pg);
-            deref_object_state(pg, &op_data->object_state, true);
-        }
-        for (auto cl_it = msgr.clients.find(cur_op->client_id); cl_it != msgr.clients.end(); )
-        {
-            cl_it->second->dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
-            break;
-        }
-        dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
-        if (immediate_commit == IMMEDIATE_NONE)
-        {
-            unstable_write_count++;
-            if (unstable_write_count >= autosync_writes)
+            // FIXME: We don't have to report all changed PG states here
+            this->pg_state_dirty.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
+            if (pg.state != PG_ACTIVE)
             {
-                unstable_write_count = 0;
-                autosync();
+                // Check that current OSD set is in history and/or add it there
+                std::vector<osd_num_t> history_set;
+                for (auto peer_osd: pg.cur_set)
+                    if (peer_osd != 0)
+                        history_set.push_back(peer_osd);
+                std::sort(history_set.begin(), history_set.end());
+                auto it = std::lower_bound(pg.target_history.begin(), pg.target_history.end(), history_set);
+                if (it == pg.target_history.end() || *it != history_set)
+                {
+                    pg.target_history.insert(it, history_set);
+                    // Like in peering: otherwise the PG reconciling loop sees the old history and stops the PG
+                    st_cli->pool_config[pg.pool_id].pg_config[pg.pg_num].target_history = pg.target_history;
+                }
             }
+            pg.history_changed = true;
+            report_pg_states();
         }
-        pg.total_count--;
+        return pg.epoch > pg.reported_epoch;
     }
-    cur_op->reply.hdr.retval = 0;
-    // indicate possibly unfinished (left_on_dead) deletions
-    cur_op->reply.del.flags = OSD_DEL_SUPPORT_LEFT_ON_DEAD;
-    if (pg.dead_peers.size() > 0)
-    {
-        int max_del = (OSD_PACKET_SIZE-sizeof(cur_op->reply.del)) / sizeof(uint32_t);
-        cur_op->reply.del.flags |= OSD_DEL_LEFT_ON_DEAD;
-        cur_op->reply.del.left_on_dead_count = pg.dead_peers.size() < max_del
-            ? pg.dead_peers.size() : max_del;
-        uint32_t *left_on_dead = (uint32_t*)((&cur_op->reply.del) + 1);
-        for (int i = 0; i < cur_op->reply.del.left_on_dead_count; i++)
-        {
-            left_on_dead[i] = pg.dead_peers[i];
-        }
-    }
-continue_others:
-    osd_op_t *next_op = NULL;
-    auto next_it = pg.write_queue.find(op_data->oid);
-    if (next_it != pg.write_queue.end() && next_it->second == cur_op)
-    {
-        pg.write_queue.erase(next_it++);
-        if (next_it != pg.write_queue.end() && next_it->first == op_data->oid)
-            next_op = next_it->second;
-    }
-    finish_op(cur_op, cur_op->reply.hdr.retval);
-    if (next_op)
-    {
-        // Continue next operation on the same object
-        pg_continue_queued_op(next_op);
-    }
+    return false;
 }

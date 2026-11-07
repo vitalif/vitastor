@@ -156,6 +156,7 @@ bool osd_t::check_peer_config(osd_client_t *cl, json11::Json conf)
         }
     }
     cl->enable_pg_locks = conf["features"]["pg_locks"].bool_value();
+    cl->enable_tombstones = conf["features"]["tombstones"].bool_value();
     return true;
 }
 
@@ -381,6 +382,8 @@ void osd_t::report_statistics()
         pg_stats["incomplete_count"] = pg.incomplete_objects.size();
         if (pg.corrupted_count)
             pg_stats["corrupted_count"] = pg.corrupted_count;
+        if (pg.tomb_objects.size())
+            pg_stats["tombstone_count"] = pg.tomb_objects.size();
         pg_stats["write_osd_set"] = pg.cur_set;
         txn.push_back(json11::Json::object {
             { "request_put", json11::Json::object {

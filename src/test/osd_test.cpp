@@ -894,6 +894,126 @@ void test_ec33_chain_read_phantom_bitmap_source()
     printf("test_ec33_chain_read_phantom_bitmap_source passed\n");
 }
 
+// A chain element that is a recorded deletion must be skipped by chained
+// reads: no bitmap request and no data request may be sent for it, and the
+// read must complete with zeros instead of touching a (possibly lagging and
+// ghost-holding) copy under the tombstone.
+void test_ec33_chain_read_parent_tombstone()
+{
+    printf("test_ec33_chain_read_parent_tombstone\n");
+
+    osd_test_fixture_t f;
+
+    f.configure_ec_pool(3, 3, /*primary_osd*/ 6);
+    f.st_cli->set("/vitastor/pg/history/1/1", json11::Json::object {
+        { "osd_sets", json11::Json::array {
+            json11::Json::array{ 1, 2, 3, 4, 5, 6 },
+        } },
+    });
+    f.st_cli->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "child" },
+        { "parent_id", 3 },
+    }, 1);
+    f.st_cli->set("/vitastor/config/inode/1/3", json11::Json::object {
+        { "name", "parent" },
+    }, 1);
+
+    f.start(json11::Json::object {
+        { "osd_num", 6 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+
+    inode_t child_inode  = INODE_WITH_POOL(1, 2);
+    inode_t parent_inode = INODE_WITH_POOL(1, 3);
+
+    for (int peer = 1; peer <= 5; peer++)
+        f.connect_peer(peer);
+
+    // Peering: the parent chunk was deleted everywhere (tombstone@5), but OSD 3
+    // is behind the delete and still keeps stable data at v4 under the tomb.
+    // The child was never written anywhere.
+    f.reply_peer_list(1, { { { parent_inode, 0 }, 5 } }, 0, 1);
+    f.reply_peer_list(2, { { { parent_inode, 1 }, 5 } }, 0, 1);
+    f.reply_peer_list(3, { { { parent_inode, 2 }, 4 }, { { parent_inode, 2 }, 5 } }, 1, 1);
+    f.reply_peer_list(4, { { { parent_inode, 3 }, 5 } }, 0, 1);
+    f.reply_peer_list(5, { { { parent_inode, 4 }, 5 } }, 0, 1);
+    f.reply_local_list({ { { parent_inode, 5 }, 5 } }, 0, 1);
+    f.ringloop->loop();
+    assert(f.pg(1, 1).state == (PG_ACTIVE|PG_HAS_TOMB));
+
+    // Adoption must mark the parent as a recorded deletion and the state
+    // must resolve through the normal lookup even though a tomb is neither
+    // degraded nor misplaced - the ghost data at v4 is the sweep's job
+    object_id parent_oid = { parent_inode, 0 };
+    pg_osd_set_state_t *parent_state = f.get_object_state(f.pg(1, 1), parent_oid);
+    assert(parent_state && (parent_state->state & OBJ_TOMB));
+
+    // Client read of child, 0-128K
+    auto *read_op = new osd_op_t();
+    read_op->op_type = OSD_OP_IN;
+    read_op->client_id = 0;
+    read_op->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    read_op->req.rw.header.id = 2;
+    read_op->req.rw.header.opcode = OSD_OP_READ;
+    read_op->req.rw.inode = child_inode;
+    read_op->req.rw.offset = 0;
+    read_op->req.rw.len = 128*1024;
+    read_op->req.rw.meta_revision = 1;
+    int read_retval = -1;
+    size_t read_len = 0;
+    bool all_zero = false;
+    read_op->callback = [&](osd_op_t *op)
+    {
+        read_retval = op->reply.hdr.retval;
+        // The result is composed as iov pieces: merged data or shared
+        // zero_buffer pieces - every byte must be zero here
+        read_len = 0, all_zero = true;
+        for (unsigned fi = 0; fi < op->iov.count && all_zero; fi++)
+        {
+            read_len += op->iov.buf[fi].iov_len;
+            uint8_t *bytes = (uint8_t*)op->iov.buf[fi].iov_base;
+            for (size_t i = 0; i < op->iov.buf[fi].iov_len; i++)
+            {
+                if (bytes[i] != 0)
+                {
+                    all_zero = false;
+                    break;
+                }
+            }
+        }
+    };
+    f.exec(read_op);
+
+    // The child bitmap may be requested from OSD 1 (role 0). The deleted
+    // parent must not be asked anything - neither remotely nor locally
+    for (int peer = 2; peer <= 5; peer++)
+        assert(f.peer_take_opt(peer, OSD_OP_SEC_READ_BMP) == NULL);
+    assert(f.bs->read_bitmap_calls.empty());
+    auto *subop = f.peer_take(1, OSD_OP_SEC_READ_BMP);
+    assert(subop->req.sec_read_bmp.len == sizeof(obj_ver_id));
+    obj_ver_id *ov = (obj_ver_id*)subop->buf;
+    assert(ov[0].oid.inode == child_inode);
+    assert(ov[0].oid.stripe == 0);
+    free(subop->buf);
+    subop->buf = malloc(8 + 4);
+    memset(subop->buf, 0, 8 + 4); // empty bitmap, no version
+    f.peer_complete(subop, 8 + 4);
+
+    f.ringloop->loop();
+
+    // The chain ended in a recorded absence: a full range of zeros
+    assert(read_retval == (int)read_op->req.rw.len);
+    assert(read_len == (size_t)read_op->req.rw.len);
+    assert(all_zero);
+
+    delete read_op;
+    printf("test_ec33_chain_read_parent_tombstone passed\n");
+}
+
 // Regression test for the bug where retrying a chained read after -EIO would
 // crash on assert(op_data->st < base_state) in read_bitmaps() because the
 // state counter was not reset before the retry.
@@ -2844,9 +2964,11 @@ void test_read_enoent_waits_behind_running_delete()
     f.exec(read);
 
     // The copy this read reads from is already deleted - the subop answers
-    // raw -ENOENT
+    // raw -ENOENT (a vanished chain carries version 0; the blockstore always
+    // stamps the reply version, the mock requires the test to do it)
     auto *local_read = f.bs->take(BS_OP_READ);
     assert(local_read->len == 4096);
+    local_read->version = 0;
     local_read->retval = -ENOENT;
     local_read->callback(local_read);
 
@@ -2866,10 +2988,11 @@ void test_read_enoent_waits_behind_running_delete()
     f.peer_write_ok(2, OSD_OP_SEC_DELETE, 1);
     assert(delete_retval == 0);
 
-    // The retry subops arrive. The object is really gone now, so the read has
-    // to resolve as non-existent: zeros with version 0
+    // The retry subops arrive. The local chain is a plain delete marker: the
+    // object is non-existent, so the read resolves as zeros with version 0
     local_read = f.bs->take(BS_OP_READ);
     assert(local_read->len == 4096);
+    local_read->version = 0;
     local_read->retval = -ENOENT;
     local_read->callback(local_read);
 
@@ -2928,6 +3051,7 @@ void test_read_enoent_without_racing_op_marks_corrupted()
 
     auto *local_read = f.bs->take(BS_OP_READ);
     assert(local_read->len == 4096);
+    local_read->version = 0; // raw ENOENT: a vanished chain answers version 0
     local_read->retval = -ENOENT;
     local_read->callback(local_read);
     // (no peer subop: a replicated read goes to the one member holding the object)
@@ -4150,6 +4274,7 @@ int main(int narg, char *args[])
     test_ec33_recovery_missing_first_part();
     test_ec42_write_parityless();
     test_ec33_chain_read_phantom_bitmap_source();
+    test_ec33_chain_read_parent_tombstone();
     test_chained_read_eio_retry();
     test_ec_degraded_read_retry_resets_parity();
     test_repeer_forgets_unstable_writes(false);

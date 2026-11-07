@@ -119,6 +119,11 @@ struct osd_client_t
     uint8_t dec_tag[16];
     size_t dec_tag_size = 0;
 
+    // Peer feature flags
+    bool check_sequencing = false;
+    bool enable_pg_locks = false;
+    bool enable_tombstones = false;
+
     // Read state
     bool io_error = false;
     int read_ready = 0;
@@ -130,8 +135,6 @@ struct osd_client_t
     std::vector<iovec> recv_list;
     std::vector<int> recv_flags;
     uint64_t read_op_id = 1;
-    bool check_sequencing = false;
-    bool enable_pg_locks = false;
     op_aes_xts_decrypt_t *xts_dec_ctx = NULL;
     size_t read_op_inline_decrypt_pos = 0;
     size_t read_op_inline_decrypt_in = 0;

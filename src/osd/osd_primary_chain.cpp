@@ -169,6 +169,13 @@ int osd_t::collect_bitmap_requests(osd_op_t *cur_op, pg_t *pg, std::vector<bitma
         auto vo_it = pg->ver_override.find(cur_oid);
         uint64_t target_version = vo_it != pg->ver_override.end() ? vo_it->second : UINT64_MAX;
         osd_num_t* cur_set = get_object_osd_set(*pg, cur_oid, &op_data->chain_states[chain_num]);
+        if (op_data->chain_states[chain_num] &&
+            op_data->chain_states[chain_num]->state & OBJ_TOMB)
+        {
+            // A recorded absence is empty at every role by definition: the chain
+            // walk simply passes over the element, no bitmap has to be asked
+            continue;
+        }
         if (pg->scheme == POOL_SCHEME_REPLICATED)
         {
             osd_num_t read_target = 0;

@@ -394,14 +394,22 @@ void cluster_client_t::send_list(inode_list_osd_t *cur_list)
         }
         else
         {
-            if (op->reply.sec_list.stable_count < op->reply.hdr.retval)
+            // A raw listing from a peer ends with its tombstones. A tombstone means
+            // "absent" - the client must not see it as an object, and it's not an
+            // unstable version either. The primary listing already filters them out
+            // and reports tombstone_count = 0
+            uint64_t total_count = op->reply.hdr.retval;
+            uint64_t tomb_count = op->reply.sec_list.tombstone_count;
+            uint64_t data_count = total_count > tomb_count ? total_count - tomb_count : 0;
+            uint64_t n_unstable = data_count > op->reply.sec_list.stable_count
+                ? data_count - op->reply.sec_list.stable_count : 0;
+            if (n_unstable > 0)
             {
                 // Unstable objects, if present, mean that someone still writes into the inode. Warn the user about it.
                 cur_list->pg->has_unstable = true;
                 fprintf(
                     stderr, "[PG %u/%u] Inode still has %ju unstable object versions out of total %ju - is it still open?\n",
-                    cur_list->pg->lst->pool_id, cur_list->pg->pg_num, op->reply.hdr.retval - op->reply.sec_list.stable_count,
-                    op->reply.hdr.retval
+                    cur_list->pg->lst->pool_id, cur_list->pg->pg_num, n_unstable, op->reply.hdr.retval
                 );
             }
             if (log_level > 0)
@@ -411,7 +419,7 @@ void cluster_client_t::send_list(inode_list_osd_t *cur_list)
                     cur_list->pg->lst->pool_id, cur_list->pg->pg_num, cur_list->osd_num, op->reply.hdr.retval
                 );
             }
-            for (uint64_t i = 0; i < op->reply.hdr.retval; i++)
+            for (uint64_t i = 0; i < data_count; i++)
             {
                 object_id oid = ((obj_ver_id*)op->buf)[i].oid;
                 oid.stripe = oid.stripe & ~STRIPE_MASK;

@@ -678,8 +678,10 @@ int blockstore_heap_t::mark_used_blocks()
                     res = EDOM;
                     return;
                 }
-                if (wr->entry_type == (BS_HEAP_DELETE|BS_HEAP_STABLE) && !li->prev)
+                if (wr->entry_type == (BS_HEAP_DELETE|BS_HEAP_STABLE) && !li->prev &&
+                    wr->version == 0)
                 {
+                    // Without a version it's a delete, not a tombstone
                     wr->set_garbage();
                     garbage_entries++;
                     garbage_memory += list_item_overhead(wr->size);
@@ -2199,6 +2201,24 @@ int blockstore_heap_t::add_delete(heap_entry_t *obj, uint32_t *modified_block)
     return add_simple(obj, 0, modified_block, BS_HEAP_DELETE|BS_HEAP_STABLE, false);
 }
 
+// Write a versioned tombstone: a stable deletion record at version `version`.
+// It erases the chain below it (is_overwrite) but, unlike a versionless delete marker,
+// it survives GC and compaction until it's purged by a delete or overwritten.
+int blockstore_heap_t::add_tombstone(object_id oid, heap_entry_t *obj, uint64_t version, uint32_t *modified_block)
+{
+    assert(version);
+    uint32_t wr_size = get_simple_entry_size();
+    // Same shape as add_simple but filling inode/stripe from oid, so that a
+    // tombstone can be recorded over a chain that doesn't exist
+    return add_entry(wr_size, obj, modified_block, false, false, false, [&](heap_entry_t *wr)
+    {
+        wr->entry_type = BS_HEAP_DELETE|BS_HEAP_STABLE;
+        wr->inode = oid.inode;
+        wr->stripe = oid.stripe;
+        wr->version = version;
+    });
+}
+
 // 2nd step: mark the block as being written (to prevent further in-memory updates to it),
 // then mark it as written, then mark LSN as fsynced, then compact objects
 
@@ -2364,12 +2384,12 @@ int blockstore_heap_t::get_next_compact(object_id & oid)
     return 0;
 }
 
-bool blockstore_heap_t::is_absent(heap_entry_t *obj)
+bool blockstore_heap_t::is_absent(heap_entry_t *obj, bool wipe_only)
 {
     bool present = false;
     iterate_with_stable(obj, UINT64_MAX, [&](heap_entry_t *wr, bool stable)
     {
-        present = (wr->type() != BS_HEAP_DELETE);
+        present = (wr->type() != BS_HEAP_DELETE || wipe_only && wr->version != 0);
         return false;
     });
     return !present;
@@ -2505,6 +2525,16 @@ heap_compact_t blockstore_heap_t::iterate_compaction(heap_entry_t *obj, uint64_t
         {
             // Object is deleted
             assert(!has_small && stable); // unstable deletes are not supported
+            if (wr->version != 0)
+            {
+                // A versioned tombstone must survive compaction. Entries below it were
+                // already marked as garbage by the tombstone write itself, there's
+                // nothing to merge and nothing to sweep
+                res.do_delete = false;
+                res.compact_lsn = 0;
+                res.compact_version = 0;
+                return res;
+            }
             if (!res.do_delete && res.compact_lsn)
             {
                 // A COMMIT above the delete reset do_delete, but all writes between
@@ -2562,12 +2592,14 @@ void blockstore_heap_t::iterate_objects(std::function<void(heap_entry_t*, uint32
 }
 
 int blockstore_heap_t::list_objects(uint32_t pg_num, object_id min_oid, object_id max_oid,
-    obj_ver_id **result_list, size_t *stable_count, size_t *unstable_count)
+    obj_ver_id **result_list, size_t *stable_count, size_t *unstable_count, size_t *tombstone_count)
 {
     obj_ver_id *res = NULL;
     size_t res_size = 0, res_alloc = 0;
     obj_ver_id *unstable = NULL;
     size_t unstable_size = 0, unstable_alloc = 0;
+    obj_ver_id *tombstone = NULL;
+    size_t tombstone_size = 0, tombstone_alloc = 0;
     uint64_t pool_id = (min_oid.inode >> (64-POOL_ID_BITS));
     if (pool_id == 0 || pool_id != (max_oid.inode >> (64-POOL_ID_BITS)))
     {
@@ -2601,7 +2633,19 @@ int blockstore_heap_t::list_objects(uint32_t pg_num, object_id min_oid, object_i
             {
                 if (stable)
                 {
-                    stable_version = wr->version;
+                    if (wr->type() == BS_HEAP_DELETE && wr->version != 0)
+                    {
+                        // Versioned tombstone: a deleted stable version, reported
+                        // in a separate trailing section
+                        if (tombstone_size >= tombstone_alloc)
+                        {
+                            tombstone_alloc = (!tombstone_alloc ? 128 : tombstone_alloc*2);
+                            tombstone = (obj_ver_id*)realloc_or_die(tombstone, sizeof(obj_ver_id) * tombstone_alloc);
+                        }
+                        tombstone[tombstone_size++] = (obj_ver_id){ .oid = oid, .version = wr->version };
+                    }
+                    else
+                        stable_version = wr->version;
                     return false;
                 }
                 if (unstable_size >= unstable_alloc)
@@ -2623,20 +2667,22 @@ int blockstore_heap_t::list_objects(uint32_t pg_num, object_id min_oid, object_i
             }
         });
     }
-    if (unstable_size)
+    if (unstable_size || tombstone_size)
     {
-        if (res_size+unstable_size > res_alloc)
+        if (res_size+unstable_size+tombstone_size > res_alloc)
         {
-            res_alloc = res_size+unstable_size;
+            res_alloc = res_size+unstable_size+tombstone_size;
             res = (obj_ver_id*)realloc_or_die(res, sizeof(obj_ver_id) * res_alloc);
         }
         memcpy(res + res_size, unstable, sizeof(obj_ver_id) * unstable_size);
+        memcpy(res + res_size+unstable_size, tombstone, sizeof(obj_ver_id) * tombstone_size);
         free(unstable);
-        unstable = NULL;
+        free(tombstone);
     }
     *result_list = res;
     *stable_count = res_size;
     *unstable_count = unstable_size;
+    *tombstone_count = tombstone_size;
     return 0;
 }
 
@@ -2927,9 +2973,12 @@ void blockstore_heap_t::apply_inflight(heap_inflight_lsn_t & inflight)
             assert(!li->prev);
             assert((li->entry.entry_type & ~BS_HEAP_GARBAGE) == (BS_HEAP_DELETE|BS_HEAP_STABLE));
         }
-        else if (!li->prev && li->next->entry.entry_type == (BS_HEAP_DELETE|BS_HEAP_STABLE))
+        else if (!li->prev && li->next->entry.entry_type == (BS_HEAP_DELETE|BS_HEAP_STABLE) &&
+            li->next->entry.version == 0)
         {
-            // free BS_HEAP_DELETEs when all previous entries are also freed
+            // Free versionless BS_HEAP_DELETE markers when all previous entries are also
+            // freed. A versioned tombstone is never garbage-collected this way: it's the
+            // only record that the object was deleted and must survive as a chain head
             mark_garbage(li->next->block_num, &li->next->entry, UINT32_MAX, UINT32_MAX);
         }
         unlink_list_item(li);

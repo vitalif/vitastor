@@ -7,10 +7,12 @@
 #include <stdint.h>
 
 #include "cpp-btree/btree_map.h"
+#include "../util/robin_hood.h"
 
 #include "object_id.h"
 #include "osd_ops.h"
 #include "pg_states.h"
+#include <set>
 
 #define PG_EPOCH_BITS 48
 
@@ -18,7 +20,7 @@ struct pg_obj_loc_t
 {
     uint64_t role;
     osd_num_t osd_num;
-    uint32_t loc_bad; // LOC_OUTDATED / LOC_CORRUPTED / LOC_INCONSISTENT
+    uint32_t loc_bad; // LOC_OUTDATED / LOC_CORRUPTED / LOC_INCONSISTENT / LOC_TOMB
 };
 
 typedef std::vector<pg_obj_loc_t> pg_osd_set_t;
@@ -39,6 +41,8 @@ struct pg_list_result_t
     obj_ver_id *buf = NULL;
     uint64_t total_count;
     uint64_t stable_count;
+    // trailing tombstone entries (reply layout is [stable][unstable][tombstones])
+    uint64_t tombstone_count = 0;
 };
 
 struct osd_op_t;
@@ -75,6 +79,12 @@ struct flush_action_t
     bool submitted = false;
 };
 
+struct pg_del_t
+{
+    uint64_t ver = 0; // recreation floor: the version the delete consumed
+    uint64_t seq = 0; // osd_t::sync_del_seq at the moment this floor was armed
+};
+
 struct pg_flush_batch_t
 {
     std::map<osd_num_t, std::vector<obj_ver_id>> rollback_lists;
@@ -92,6 +102,7 @@ struct pg_t
     pool_id_t pool_id = 0;
     pg_num_t pg_num = 0;
     uint64_t clean_count = 0, total_count = 0;
+    bool enable_tombstones = false;
     bool disable_pg_locks = false;
     // epoch number - should increase with each non-clean activation of the PG
     uint64_t epoch = 0, reported_epoch = 0, reporting_epoch = 0;
@@ -124,10 +135,18 @@ struct pg_t
     // which is up to ~192 MB per 1 TB in the worst case scenario
     std::map<pg_osd_set_t, pg_osd_set_state_t> state_dict;
     uint64_t corrupted_count;
-    btree::btree_map<object_id, pg_osd_set_state_t*> inconsistent_objects, incomplete_objects, misplaced_objects, degraded_objects;
+    btree::btree_map<object_id, pg_osd_set_state_t*> inconsistent_objects, incomplete_objects, misplaced_objects, degraded_objects, tomb_objects;
+
     std::map<obj_piece_id_t, flush_action_t> flush_actions;
     std::vector<obj_ver_osd_t> copies_to_delete_after_sync;
+    // ver_override is only for EC to prevent reading the newest version
+    // when it's not target or not fully written yet (set from peering and write only)
     btree::btree_map<object_id, uint64_t> ver_override;
+    // temporary delete versions saved until the delete is fsynced to prevent
+    // recreating the object below the delete version, cleaned up on fsync
+    robin_hood::unordered_map<object_id, pg_del_t> del_version;
+    // objects with fsync-pending deletes or tombstones
+    robin_hood::unordered_map<object_id, uint64_t> unsynced_deletes;
     pg_peering_state_t *peering_state = NULL;
     pg_flush_batch_t *flush_batch = NULL;
 

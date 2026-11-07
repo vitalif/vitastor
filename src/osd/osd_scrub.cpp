@@ -45,6 +45,7 @@ void osd_t::scrub_list(pool_pg_num_t pg_id, osd_num_t role_osd, object_id min_oi
                 .buf = (obj_ver_id*)op->bs_op->buf,
                 .total_count = (uint64_t)op->bs_op->retval,
                 .stable_count = op->bs_op->version,
+                .tombstone_count = op->bs_op->tombstone_count,
             };
             delete op->bs_op;
             op->bs_op = NULL;
@@ -90,6 +91,7 @@ void osd_t::scrub_list(pool_pg_num_t pg_id, osd_num_t role_osd, object_id min_oi
                 .buf = (obj_ver_id*)op->buf,
                 .total_count = (uint64_t)op->reply.hdr.retval,
                 .stable_count = op->reply.sec_list.stable_count,
+                .tombstone_count = op->reply.sec_list.tombstone_count,
             };
             // set op->buf to NULL so it doesn't get freed
             op->buf = NULL;
@@ -134,7 +136,9 @@ int osd_t::pick_next_scrub(object_id & next_oid)
             // Continue scrubbing from the next object
             if (scrub_last_pg == pg_it->first)
             {
-                while (scrub_list_pos < scrub_cur_list.total_count)
+                // Tombstone entries at the tail don't need data comparison - skip them
+                uint64_t scrub_scan_end = scrub_cur_list.total_count - scrub_cur_list.tombstone_count;
+                while (scrub_list_pos < scrub_scan_end)
                 {
                     auto oid = scrub_cur_list.buf[scrub_list_pos].oid;
                     oid.stripe &= ~STRIPE_MASK;
@@ -155,7 +159,7 @@ int osd_t::pick_next_scrub(object_id & next_oid)
                 }
             }
             if (scrub_last_pg == pg_it->first &&
-                scrub_list_pos >= scrub_cur_list.total_count &&
+                scrub_list_pos >= scrub_cur_list.total_count - scrub_cur_list.tombstone_count &&
                 scrub_cur_list.stable_count < scrub_list_limit)
             {
                 // End of the list, mark this PG as scrubbed and go to the next PG
@@ -242,7 +246,8 @@ void osd_t::submit_scrub_op(object_id oid)
     osd_op->callback = [this](osd_op_t *osd_op)
     {
         object_id oid = { .inode = osd_op->req.rw.inode, .stripe = osd_op->req.rw.offset };
-        if (osd_op->reply.hdr.retval < 0 && osd_op->reply.hdr.retval != -ENOENT)
+        if (osd_op->reply.hdr.retval < 0 && osd_op->reply.hdr.retval != -ENOENT &&
+            osd_op->reply.hdr.retval != -ENODATA)
         {
             // Scrub error
             printf(
@@ -428,7 +433,7 @@ void osd_t::submit_scrub_subops(osd_op_t *cur_op)
     for (int i = 0; i < op_data->stripe_count; i++)
     {
         submit_primary_subop(cur_op, &op_data->subops[i], &op_data->stripes[i],
-            false, op_data->oid.inode, op_data->target_ver);
+            false, op_data->oid.inode, op_data->target_ver, true);
     }
 }
 

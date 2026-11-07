@@ -160,7 +160,7 @@ int osd_t::submit_primary_subop_batch(int submit_type, inode_t inode, uint64_t o
         {
             si->osd_num = role_osd_num;
             si->role = stripe_num;
-            submit_primary_subop(cur_op, &op_data->subops[i], si, wr, inode, op_version);
+            submit_primary_subop(cur_op, &op_data->subops[i], si, wr, inode, op_version, true);
             i++;
         }
         else
@@ -172,7 +172,7 @@ int osd_t::submit_primary_subop_batch(int submit_type, inode_t inode, uint64_t o
 }
 
 void osd_t::submit_primary_subop(osd_op_t *cur_op, osd_op_t *subop,
-    osd_rmw_stripe_t *si, bool wr, inode_t inode, uint64_t op_version)
+    osd_rmw_stripe_t *si, bool wr, inode_t inode, uint64_t op_version, bool save_si)
 {
     uint32_t subop_len = wr
         ? si->write_end - si->write_start
@@ -192,8 +192,11 @@ void osd_t::submit_primary_subop(osd_op_t *cur_op, osd_op_t *subop,
         subop->bitmap = 0;
         subop->bitmap_len = 0;
     }
-    // Using rmw_buf to pass pointer to stripes. Dirty but works
-    subop->rmw_buf = si;
+    if (save_si)
+    {
+        // Using rmw_buf to pass pointer to stripes. Dirty but works
+        subop->rmw_buf = si;
+    }
     if (si->osd_num == this->osd_num)
     {
         clock_gettime(CLOCK_REALTIME, &subop->tv_begin);
@@ -313,6 +316,7 @@ static uint64_t bs_op_to_osd_op[] = {
     OSD_OP_SEC_DELETE,          // BS_OP_DELETE = 6
     OSD_OP_SEC_LIST,            // BS_OP_LIST = 7
     OSD_OP_SEC_ROLLBACK,        // BS_OP_ROLLBACK = 8
+    OSD_OP_SEC_TOMBSTONE,       // BS_OP_TOMBSTONE = 9
 };
 
 void osd_t::handle_primary_bs_subop(osd_op_t *subop)
@@ -382,6 +386,19 @@ void osd_t::handle_primary_subop(osd_op_t *subop, osd_op_t *cur_op)
     else
         expected = 0;
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    if (retval == -ENODATA && opcode == OSD_OP_SEC_READ)
+    {
+        // A recorded absence (tombstone): the store record proves it, so zeros
+        // are the truth and never an error. The reply keeps the recorded
+        // version, so a recreation is written above the recorded deletion
+        retval = expected;
+        if (subop->rmw_buf)
+        {
+            if (expected > 0)
+                memset(((osd_rmw_stripe_t*)subop->rmw_buf)->read_buf, 0, expected);
+            ((osd_rmw_stripe_t*)subop->rmw_buf)->not_exists = true;
+        }
+    }
     if (retval == -ENOENT && opcode == OSD_OP_SEC_READ)
     {
         // 1) ENOENT is not an error for clean object reads from 1 replica
@@ -392,20 +409,22 @@ void osd_t::handle_primary_subop(osd_op_t *subop, osd_op_t *cur_op)
         if (op_data->flags & OP_DATA_ENOENT_OK)
         {
             retval = expected;
-            if (expected > 0)
+            if (expected > 0 && subop->rmw_buf)
                 memset(((osd_rmw_stripe_t*)subop->rmw_buf)->read_buf, 0, expected);
             subop->reply.sec_rw.version = 0;
         }
         else
             retval = -EIO;
-        ((osd_rmw_stripe_t*)subop->rmw_buf)->not_exists = true;
+        if (subop->rmw_buf)
+            ((osd_rmw_stripe_t*)subop->rmw_buf)->not_exists = true;
     }
     if (opcode == OSD_OP_SEC_READ && (retval == -EIO || retval == -EDOM) ||
         opcode == OSD_OP_SEC_WRITE && retval != expected)
     {
         // We'll retry reads from other replica(s) on EIO/EDOM and mark object as corrupted
         // And we'll mark write as failed
-        ((osd_rmw_stripe_t*)subop->rmw_buf)->read_error = true;
+        if (subop->rmw_buf)
+            ((osd_rmw_stripe_t*)subop->rmw_buf)->read_error = true;
     }
     if (retval == expected && (opcode == OSD_OP_SEC_READ || opcode == OSD_OP_SEC_WRITE || opcode == OSD_OP_SEC_WRITE_STABLE))
     {
@@ -452,10 +471,11 @@ void osd_t::handle_primary_subop(osd_op_t *subop, osd_op_t *cur_op)
             else
                 printf("locally: retval = %d (expected %d)\n", retval, expected);
         }
-        else if (opcode == OSD_OP_SEC_DELETE)
+        else if (opcode == OSD_OP_SEC_DELETE || opcode == OSD_OP_SEC_TOMBSTONE)
         {
             printf(
-                "delete subop to %jx:%jx v%ju failed on osd %jd: retval = %d (expected %d)\n",
+                "%s subop to %jx:%jx v%ju failed on osd %jd: retval = %d (expected %d)\n",
+                opcode == OSD_OP_SEC_TOMBSTONE ? "tombstone" : "delete",
                 subop->req.sec_del.oid.inode, subop->req.sec_del.oid.stripe, subop->req.sec_del.version,
                 peer_osd, retval, expected
             );
@@ -475,7 +495,10 @@ void osd_t::handle_primary_subop(osd_op_t *subop, osd_op_t *cur_op)
         }
         if (subop->client_id && retval != -EDOM && retval != -ERANGE && retval != -EAGAIN &&
             (retval != -ENOSPC || opcode != OSD_OP_SEC_WRITE && opcode != OSD_OP_SEC_WRITE_STABLE) &&
-            (retval != -EIO || opcode != OSD_OP_SEC_READ))
+            (retval != -EIO || opcode != OSD_OP_SEC_READ) &&
+            // A pre-ack record sync that hit a dead peer (EPIPE) is normal: the
+            // member is already gone, its copy of the record dies with its cache
+            (retval != -EPIPE || opcode != OSD_OP_SEC_SYNC))
         {
             // Drop connection on unexpected errors
             msgr.stop_client(subop->client_id);
@@ -517,7 +540,10 @@ void osd_t::handle_primary_subop(osd_op_t *subop, osd_op_t *cur_op)
     }
     if ((op_data->errors + op_data->done) >= op_data->n_subops)
     {
-        if (!op_data->errors || !op_data->done || opcode != OSD_OP_SEC_WRITE && opcode != OSD_OP_SEC_WRITE_STABLE)
+        // Write, delete and tombstone keep the subop array alive here
+        if ((!op_data->errors || !op_data->done ||
+            opcode != OSD_OP_SEC_WRITE && opcode != OSD_OP_SEC_WRITE_STABLE &&
+            opcode != OSD_OP_SEC_DELETE && opcode != OSD_OP_SEC_TOMBSTONE))
         {
             delete[] op_data->subops;
             op_data->subops = NULL;
@@ -560,124 +586,6 @@ bool contains_osd(osd_num_t *osd_set, uint64_t size, osd_num_t osd_num)
         }
     }
     return false;
-}
-
-void osd_t::submit_primary_del_subops(osd_op_t *cur_op, osd_num_t *cur_set, uint64_t set_size, pg_osd_set_t & loc_set)
-{
-    osd_primary_op_data_t *op_data = cur_op->op_data;
-    bool rep = op_data->pg->scheme == POOL_SCHEME_REPLICATED;
-    // A primary delete (cur_set == NULL) also has to clear copies the object state
-    // doesn't know about: peering drops copies of a *current* role owner that lag
-    // behind target, so they are invisible to object_state, never deleted, and they
-    // resurrect old bytes under a recreated object (blockstore read-merge walks every
-    // version below the newest one).  Deleting from every live member is safe: a
-    // delete of an absent copy is a 0 no-op.
-    int n_extra_roles = cur_set || !op_data->pg ? 0 : op_data->pg->pg_size;
-    obj_ver_osd_t extra_chunks[loc_set.size() + (size_t)n_extra_roles];
-    int chunks_to_del = 0;
-    for (auto & chunk: loc_set)
-    {
-        // ordered comparison for EC/XOR, unordered for replicated pools
-        if (!cur_set || (rep
-            ? !contains_osd(cur_set, set_size, chunk.osd_num)
-            : (chunk.osd_num != cur_set[chunk.role])))
-        {
-            extra_chunks[chunks_to_del++] = (obj_ver_osd_t){
-                .osd_num = chunk.osd_num,
-                .oid = {
-                    .inode = op_data->oid.inode,
-                    .stripe = op_data->oid.stripe | (rep ? 0 : chunk.role),
-                },
-                // Same version as write
-                .version = op_data->fact_ver,
-            };
-        }
-    }
-    if (!cur_set && op_data->pg)
-    {
-        pg_t & pg = *op_data->pg;
-        for (int role = 0; role < (int)pg.cur_set.size(); role++)
-        {
-            if (pg.cur_set[role] == 0)
-            {
-                continue;
-            }
-            object_id role_oid = {
-                .inode = op_data->oid.inode,
-                .stripe = op_data->oid.stripe | (rep ? 0 : (uint64_t)role),
-            };
-            int j;
-            for (j = 0; j < chunks_to_del; j++)
-            {
-                if (extra_chunks[j].osd_num == pg.cur_set[role] &&
-                    extra_chunks[j].oid == role_oid)
-                {
-                    break;
-                }
-            }
-            if (j >= chunks_to_del)
-            {
-                extra_chunks[chunks_to_del++] = (obj_ver_osd_t){
-                    .osd_num = pg.cur_set[role],
-                    .oid = role_oid,
-                    .version = op_data->fact_ver,
-                };
-            }
-        }
-    }
-    submit_primary_del_batch(cur_op, extra_chunks, chunks_to_del);
-}
-
-void osd_t::submit_primary_del_batch(osd_op_t *cur_op, obj_ver_osd_t *chunks_to_delete, int chunks_to_delete_count)
-{
-    osd_primary_op_data_t *op_data = cur_op->op_data;
-    op_data->n_subops = chunks_to_delete_count;
-    op_data->done = op_data->errors = op_data->errcode = 0;
-    if (op_data->n_subops <= 0)
-    {
-        return;
-    }
-    osd_op_t *subops = new osd_op_t[chunks_to_delete_count];
-    op_data->subops = subops;
-    for (int i = 0; i < chunks_to_delete_count; i++)
-    {
-        auto & chunk = chunks_to_delete[i];
-        if (chunk.osd_num == this->osd_num)
-        {
-            clock_gettime(CLOCK_REALTIME, &subops[i].tv_begin);
-            subops[i].op_type = (uint64_t)cur_op;
-            subops[i].bs_op = new blockstore_op_t({
-                .opcode = BS_OP_DELETE,
-                .callback = [subop = &subops[i], this](blockstore_op_t *bs_subop)
-                {
-                    handle_primary_bs_subop(subop);
-                },
-                { {
-                    .oid = chunk.oid,
-                    .version = chunk.version,
-                } },
-            });
-            bs->enqueue_op(subops[i].bs_op);
-        }
-        else
-        {
-            subops[i].op_type = OSD_OP_OUT;
-            subops[i].req = (osd_any_op_t){ .sec_del = {
-                .header = {
-                    .magic = SECONDARY_OSD_OP_MAGIC,
-                    .opcode = OSD_OP_SEC_DELETE,
-                },
-                .oid = chunk.oid,
-                .version = chunk.version,
-                .flags = cur_op->client_id == SELF_CLIENT && cur_op->req.hdr.opcode != OSD_OP_SCRUB ? OSD_OP_RECOVERY_RELATED : 0,
-            } };
-            subops[i].callback = [cur_op, this](osd_op_t *subop)
-            {
-                handle_primary_subop(subop, cur_op);
-            };
-            submit_to_osd(&subops[i], chunk.osd_num);
-        }
-    }
 }
 
 void osd_t::submit_primary_sync_subops(osd_op_t *cur_op)
@@ -903,7 +811,7 @@ void osd_t::pg_cancel_write_queue(pg_t & pg, osd_op_t *first_op, object_id oid, 
     {
         // First erase them and then run finish_op() for the sake of reenterability
         // Calling finish_op() on a live iterator previously triggered a bug where some
-        // of the OSDs were looping infinitely if you stopped all of them with kill -INT during recovery
+        // of the OSDs were looping infinitely if you stopped all of OSDs with kill -INT during recovery
         pg.write_queue.erase(st_it, it);
         for (auto op: cancel_ops)
         {
@@ -913,14 +821,16 @@ void osd_t::pg_cancel_write_queue(pg_t & pg, osd_op_t *first_op, object_id oid, 
 }
 
 // Continue the next queued operation of an object. The queue holds writes and
-// deletes, and reads that hit a raw ENOENT from an op racing them, so the
-// drained operation has to be dispatched by its opcode
+// deletes, reads that hit a raw ENOENT from an op racing them, and internal
+// tombstone cleanups, so the drained operation has to be dispatched by its opcode
 void osd_t::pg_continue_queued_op(osd_op_t *next_op)
 {
     if (next_op->req.hdr.opcode == OSD_OP_READ)
         continue_primary_read(next_op);
     else if (next_op->req.hdr.opcode == OSD_OP_WRITE)
         continue_primary_write(next_op);
+    else if (next_op->req.hdr.opcode == OSD_OP_TOMB_CLEANUP)
+        continue_primary_forget(next_op);
     else
         continue_primary_del(next_op);
 }

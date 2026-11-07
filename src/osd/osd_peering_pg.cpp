@@ -9,7 +9,8 @@ struct obj_ver_role
     object_id oid;
     uint64_t version;
     osd_num_t osd_num;
-    bool is_stable;
+    bool is_stable: 1;
+    bool is_tomb: 1;
 };
 
 inline bool operator < (const obj_ver_role & a, const obj_ver_role & b)
@@ -47,6 +48,7 @@ struct pg_obj_state_check_t
     uint64_t target_ver = 0;
     uint64_t n_copies = 0, has_roles = 0, n_roles = 0, n_stable = 0, n_mismatched = 0;
     uint64_t n_unstable = 0, n_invalid = 0;
+    bool target_tomb = false;
     pg_osd_set_t osd_set;
     int log_level;
 
@@ -185,6 +187,18 @@ void pg_obj_state_check_t::finish_object()
         ver_end = list_pos;
     }
     obj_end = list_pos;
+    target_tomb = false;
+    if (target_ver)
+    {
+        for (int i = ver_start; i < ver_end; i++)
+        {
+            if (list[i].is_tomb)
+            {
+                target_tomb = true;
+                break;
+            }
+        }
+    }
     // Remember the decision
     uint64_t state = 0;
     if (n_invalid > 0)
@@ -259,7 +273,7 @@ void pg_obj_state_check_t::finish_object()
     {
         return;
     }
-    if (!replicated && n_roles < pg->pg_data_size)
+    if (!target_tomb && !replicated && n_roles < pg->pg_data_size)
     {
         if (log_level > 1)
         {
@@ -268,7 +282,7 @@ void pg_obj_state_check_t::finish_object()
         state = OBJ_INCOMPLETE;
         pg->state = pg->state | PG_HAS_INCOMPLETE;
     }
-    else if ((replicated ? n_copies : n_roles) < pg->pg_cursize)
+    else if (!target_tomb && (replicated ? n_copies : n_roles) < pg->pg_cursize)
     {
         if (log_level > 1)
         {
@@ -286,17 +300,56 @@ void pg_obj_state_check_t::finish_object()
         state |= OBJ_MISPLACED;
         pg->state = pg->state | PG_HAS_MISPLACED;
     }
+    if (target_tomb)
+    {
+        state |= OBJ_TOMB;
+        pg->state = pg->state | PG_HAS_TOMB;
+    }
     if (log_level > 1 && (state & (OBJ_INCOMPLETE | OBJ_DEGRADED)) ||
         log_level > 2 && (state & OBJ_MISPLACED))
     {
         for (int i = obj_start; i < obj_end; i++)
         {
             printf("v%ju present on: osd %ju, role %jd%s\n", list[i].version, list[i].osd_num,
-                (list[i].oid.stripe & STRIPE_MASK), list[i].is_stable ? " (stable)" : "");
+                (list[i].oid.stripe & STRIPE_MASK),
+                list[i].is_tomb ? " (tombstone)" : (list[i].is_stable ? " (stable)" : ""));
         }
     }
     pg->total_count++;
-    if (state != 0 || ver_end < obj_end)
+    if (target_tomb)
+    {
+        osd_set.clear();
+        for (int i = ver_start; i < ver_end; i++)
+        {
+            if (list[i].is_tomb)
+            {
+                // Data copies at the tombstone version don't count as target copies
+                osd_set.push_back((pg_obj_loc_t){
+                    .role = (list[i].oid.stripe & STRIPE_MASK),
+                    .osd_num = list[i].osd_num,
+                    .loc_bad = target_tomb ? (uint32_t)LOC_TOMB : 0,
+                });
+            }
+        }
+        for (int i = ver_start; i < ver_end; i++)
+        {
+            if (!list[i].is_tomb)
+            {
+                // Data copies at the tombstone version count as outdated
+                osd_set.push_back((pg_obj_loc_t){
+                    .role = (list[i].oid.stripe & STRIPE_MASK),
+                    .osd_num = list[i].osd_num,
+                    .loc_bad = LOC_OUTDATED,
+                });
+                if (!(state & (OBJ_INCOMPLETE | OBJ_DEGRADED)))
+                {
+                    state |= OBJ_MISPLACED;
+                    pg->state = pg->state | PG_HAS_MISPLACED;
+                }
+            }
+        }
+    }
+    else if (state != 0 || ver_end < obj_end)
     {
         osd_set.clear();
         for (int i = ver_start; i < ver_end; i++)
@@ -304,7 +357,7 @@ void pg_obj_state_check_t::finish_object()
             osd_set.push_back((pg_obj_loc_t){
                 .role = (list[i].oid.stripe & STRIPE_MASK),
                 .osd_num = list[i].osd_num,
-                .loc_bad = 0,
+                .loc_bad = target_tomb ? (uint32_t)LOC_TOMB : 0,
             });
         }
     }
@@ -412,7 +465,12 @@ retry:
     {
         it->second.object_count++;
     }
-    if (state & OBJ_INCONSISTENT)
+    if (state & OBJ_TOMB)
+    {
+        tomb_objects[oid] = &it->second;
+        this->state |= PG_HAS_TOMB;
+    }
+    else if (state & OBJ_INCONSISTENT)
     {
         inconsistent_objects[oid] = &it->second;
     }
@@ -424,7 +482,7 @@ retry:
     {
         degraded_objects[oid] = &it->second;
     }
-    else
+    else if (state & OBJ_MISPLACED)
     {
         misplaced_objects[oid] = &it->second;
     }
@@ -447,6 +505,7 @@ void pg_t::calc_object_states(int log_level)
     for (auto it: ps->list_results)
     {
         auto nstab = it.second.stable_count;
+        auto ntomb = it.second.tombstone_count;
         auto n = it.second.total_count;
         auto osd_num = it.first;
         uint64_t start = st.list.size();
@@ -462,7 +521,8 @@ void pg_t::calc_object_states(int log_level)
                 .oid = ov->oid,
                 .version = ov->version,
                 .osd_num = osd_num,
-                .is_stable = i < nstab,
+                .is_stable = i < nstab || i >= n - ntomb,
+                .is_tomb = ntomb > 0 && i >= n - ntomb,
             };
         }
         free(it.second.buf);
@@ -498,6 +558,7 @@ void pg_t::calc_object_states(int log_level)
                     std::to_string(loc.osd_num)+
                     (st.replicated ? "" : "("+std::to_string(loc.role)+")")+
                     (loc.loc_bad & LOC_OUTDATED ? "(old)" : "")+
+                    (loc.loc_bad & LOC_TOMB ? "(tomb)" : "")+
                     (loc.loc_bad & LOC_CORRUPTED ? "(corrupted)" : "")+
                     (loc.loc_bad & LOC_INCONSISTENT ? "(inconsistent)" : "");
             }

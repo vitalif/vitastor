@@ -618,6 +618,8 @@ void osd_t::exec_op(osd_op_t *cur_op)
     if (stopping)
     {
         // Throw operation away
+        if (cur_op->op_data)
+            free(cur_op->op_data);
         delete cur_op;
         return;
     }
@@ -682,6 +684,14 @@ void osd_t::exec_op(osd_op_t *cur_op)
     else if (cur_op->req.hdr.opcode == OSD_OP_DELETE)
     {
         continue_primary_del(cur_op);
+    }
+    else if (cur_op->req.hdr.opcode == OSD_OP_TOMB_CLEANUP)
+    {
+        // Internal operation of the cleanup engine, never accepted from clients
+        if (cur_op->client_id != SELF_CLIENT)
+            finish_op(cur_op, -EINVAL);
+        else
+            continue_primary_forget(cur_op);
     }
     else if (cur_op->req.hdr.opcode == OSD_OP_SCRUB)
     {
@@ -799,7 +809,8 @@ void osd_t::print_slow()
                 }
                 bufprintf(": %s id=%ju", osd_op_names[op->req.hdr.opcode], op->req.hdr.id);
                 if (op->req.hdr.opcode == OSD_OP_SEC_READ || op->req.hdr.opcode == OSD_OP_SEC_WRITE ||
-                    op->req.hdr.opcode == OSD_OP_SEC_WRITE_STABLE || op->req.hdr.opcode == OSD_OP_SEC_DELETE)
+                    op->req.hdr.opcode == OSD_OP_SEC_WRITE_STABLE || op->req.hdr.opcode == OSD_OP_SEC_DELETE ||
+                    op->req.hdr.opcode == OSD_OP_SEC_TOMBSTONE)
                 {
                     bufprintf(" %jx:%jx v", op->req.sec_rw.oid.inode, op->req.sec_rw.oid.stripe);
                     if (op->req.sec_rw.version == UINT64_MAX)
@@ -810,7 +821,7 @@ void osd_t::print_slow()
                     {
                         bufprintf("%ju", op->req.sec_rw.version);
                     }
-                    if (op->req.hdr.opcode != OSD_OP_SEC_DELETE)
+                    if (op->req.hdr.opcode != OSD_OP_SEC_DELETE && op->req.hdr.opcode != OSD_OP_SEC_TOMBSTONE)
                     {
                         bufprintf(" offset=%x len=%x", op->req.sec_rw.offset, op->req.sec_rw.len);
                     }
@@ -845,6 +856,7 @@ void osd_t::print_slow()
                 if (op->req.hdr.opcode == OSD_OP_SEC_READ || op->req.hdr.opcode == OSD_OP_SEC_WRITE ||
                     op->req.hdr.opcode == OSD_OP_SEC_WRITE_STABLE || op->req.hdr.opcode == OSD_OP_SEC_DELETE ||
                     op->req.hdr.opcode == OSD_OP_SEC_SYNC || op->req.hdr.opcode == OSD_OP_SEC_LIST ||
+                    op->req.hdr.opcode == OSD_OP_SEC_TOMBSTONE ||
                     op->req.hdr.opcode == OSD_OP_SEC_STABILIZE || op->req.hdr.opcode == OSD_OP_SEC_ROLLBACK ||
                     op->req.hdr.opcode == OSD_OP_SEC_READ_BMP)
                 {

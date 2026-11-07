@@ -24,4 +24,6 @@ const char* osd_op_names[] = {
     "scrub",
     "describe",
     "sec_lock",
+    "sec_tombstone",
+    "tomb_cleanup",
 };

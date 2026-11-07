@@ -2286,6 +2286,243 @@ static void test_big_write_after_redirect_intent()
     free(op2.buf);
 }
 
+// Tombstone: a versioned delete marker that survives compaction and restart,
+// is reported by LIST in a dedicated trailing section, and can be swept by a
+// plain versionless delete after all peers are back
+static void test_tombstone()
+{
+    printf("\n-- test_tombstone\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    test.init();
+    assert(!test.bs->reshard_start(1, 1, 0x20000, 0));
+
+    object_id oid1 = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    object_id oid2 = { .inode = INODE_WITH_POOL(1, 1), .stripe = 128*1024 };
+    object_id oid3 = { .inode = INODE_WITH_POOL(1, 1), .stripe = 256*1024 };
+
+    struct listing_t
+    {
+        int64_t retval; uint64_t stable, tomb; obj_ver_id *lst;
+    };
+    auto do_list = [&](uint32_t limit) -> listing_t
+    {
+        blockstore_op_t lop;
+        lop.opcode = BS_OP_LIST;
+        lop.min_oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+        lop.max_oid = { .inode = INODE_WITH_POOL(1, 1000), .stripe = 0 };
+        lop.pg_alignment = 128*1024;
+        lop.pg_count = 1;
+        lop.pg_number = 0;
+        lop.list_stable_limit = limit;
+        test.exec_op(&lop, false);
+        assert(lop.retval >= 0);
+        return (listing_t){ .retval = lop.retval, .stable = (uint64_t)lop.version,
+            .tomb = lop.tombstone_count, .lst = (obj_ver_id*)lop.buf };
+    };
+
+    blockstore_op_t op;
+    printf("writing 1:0 v1 4K\n");
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = oid1;
+    op.version = 1;
+    op.offset = 0;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xaa, 4096);
+    test.exec_op(&op, false);
+    assert(op.retval == op.len);
+    free(op.buf);
+    op.buf = NULL;
+
+    printf("tombstone with auto version\n");
+    op.opcode = BS_OP_TOMBSTONE;
+    op.version = 0;
+    op.offset = 0;
+    op.len = 0;
+    test.exec_op(&op, false);
+    assert(op.retval == 0 && op.version == 2);
+
+    {
+        auto l = do_list(0);
+        assert(l.retval == 1 && l.stable == 0 && l.tomb == 1);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 2 }));
+        free(l.lst);
+    }
+
+    printf("read over a tombstone returns ENODATA with the recorded version\n");
+    op.opcode = BS_OP_READ;
+    op.version = 0;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    test.exec_op(&op, false);
+    assert(op.retval == -ENODATA);
+    assert(op.version == 2);
+    free(op.buf);
+    op.buf = NULL;
+
+    printf("repeated tombstones are no-ops\n");
+    op.opcode = BS_OP_TOMBSTONE;
+    op.version = 2;
+    op.len = 0;
+    test.exec_op(&op, false);
+    assert(op.retval == 0);
+    op.version = 1;
+    test.exec_op(&op, false);
+    assert(op.retval == 0 && op.version == 2);
+
+    printf("a rewrite cancels the deletion\n");
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.version = 3;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xbb, 4096);
+    test.exec_op(&op, false);
+    assert(op.retval == 4096);
+    free(op.buf);
+    op.buf = NULL;
+    {
+        auto l = do_list(0);
+        assert(l.retval == 1 && l.stable == 1 && l.tomb == 0);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 3 }));
+        free(l.lst);
+    }
+
+    printf("tombstone over an occupied version -> EEXIST, a higher one is written\n");
+    op.opcode = BS_OP_TOMBSTONE;
+    op.len = 0;
+    op.version = 3;
+    test.exec_op(&op, false);
+    assert(op.retval == -EEXIST);
+    op.version = 5;
+    test.exec_op(&op, false);
+    assert(op.retval == 0 && op.version == 5);
+    {
+        auto l = do_list(0);
+        assert(l.retval == 1 && l.stable == 0 && l.tomb == 1);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 5 }));
+        free(l.lst);
+    }
+
+    printf("the tombstone survives compaction\n");
+    test.force_compaction();
+    {
+        auto l = do_list(0);
+        assert(l.retval == 1 && l.stable == 0 && l.tomb == 1);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 5 }));
+        free(l.lst);
+    }
+
+    printf("the tombstone survives a restart\n");
+    test.destroy_bs();
+    test.init();
+    assert(!test.bs->reshard_start(1, 1, 0x20000, 0));
+    {
+        auto l = do_list(0);
+        assert(l.retval == 1 && l.tomb == 1);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 5 }));
+        free(l.lst);
+    }
+    // The first load garbage-collected the erased chain below the tombstone,
+    // so the second load sees it as a bare single entry - it must not be
+    // mistaken for a useless versionless marker and dropped
+    printf("a bare-head tombstone survives a second restart\n");
+    test.destroy_bs();
+    test.init();
+    assert(!test.bs->reshard_start(1, 1, 0x20000, 0));
+    {
+        auto l = do_list(0);
+        assert(l.retval == 1 && l.tomb == 1);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 5 }));
+        free(l.lst);
+    }
+
+    printf("a versionless delete sweeps the tombstone away\n");
+    op.opcode = BS_OP_DELETE;
+    op.oid = oid1;
+    op.version = 0;
+    op.len = 0;
+    test.exec_op(&op, false);
+    assert(op.retval == 0);
+    test.force_compaction();
+    {
+        auto l = do_list(0);
+        assert(l.retval == 0 && l.stable == 0 && l.tomb == 0);
+        free(l.lst);
+    }
+
+    printf("list_stable_limit truncates everything beyond the last stable object, tombstones included\n");
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xcc, 4096);
+    for (object_id oid: { oid1, oid2, oid3 })
+    {
+        op.oid = oid;
+        op.version = 1;
+        test.exec_op(&op, false);
+        assert(op.retval == 4096);
+    }
+    free(op.buf);
+    op.buf = NULL;
+    op.opcode = BS_OP_TOMBSTONE;
+    op.oid = oid2;
+    op.version = 0;
+    op.len = 0;
+    test.exec_op(&op, false);
+    assert(op.retval == 0 && op.version == 2);
+    // A rewrite brings oid2 back as a stable version, cancelling the deletion
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = oid2;
+    op.version = 3;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xee, 4096);
+    test.exec_op(&op, false);
+    assert(op.retval == 4096);
+    free(op.buf);
+    op.buf = NULL;
+    // Put an unstable write over oid3 and tombstone it - the tombstone wins and
+    // the unstable rewrite below it isn't reported
+    op.opcode = BS_OP_WRITE;
+    op.oid = oid3;
+    op.version = 2;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xdd, 4096);
+    test.exec_op(&op, false);
+    assert(op.retval == 4096);
+    free(op.buf);
+    op.buf = NULL;
+    op.opcode = BS_OP_TOMBSTONE;
+    op.oid = oid3;
+    op.version = 0;
+    op.len = 0;
+    test.exec_op(&op, false);
+    assert(op.retval == 0 && op.version == 3);
+    {
+        // [oid1 v1][oid2 v3 stable][oid3 tomb v3] - oid3's unstable v2 is hidden.
+        // An unbounded listing (the one peering uses) always ends with the tombstone
+        auto l0 = do_list(0);
+        assert(l0.retval == 3 && l0.stable == 2 && l0.tomb == 1);
+        assert((l0.lst[2] == (obj_ver_id){ .oid = oid3, .version = 3 }));
+        free(l0.lst);
+        // A limited page ends at its last stable oid: entries of any state
+        // (unstable and tombstones alike) beyond it belong to the next page.
+        // Consumers that must see every tombstone (peering) list without a limit
+        auto l = do_list(2);
+        assert(l.retval == 2 && l.stable == 2 && l.tomb == 0);
+        assert((l.lst[0] == (obj_ver_id){ .oid = oid1, .version = 1 }));
+        assert((l.lst[1] == (obj_ver_id){ .oid = oid2, .version = 3 }));
+        free(l.lst);
+        auto l2 = do_list(1);
+        assert(l2.retval == 1 && l2.stable == 1 && l2.tomb == 0);
+        assert((l2.lst[0] == (obj_ver_id){ .oid = oid1, .version = 1 }));
+        free(l2.lst);
+    }
+}
+
 int main(int narg, char *args[])
 {
     test_simple();
@@ -2318,5 +2555,6 @@ int main(int narg, char *args[])
     test_compact_intent_write_in_partial_csum_block();
     test_no_intent_over_unwritten_compaction();
     test_big_write_after_redirect_intent();
+    test_tombstone();
     return 0;
 }

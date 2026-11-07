@@ -10,6 +10,10 @@
 #define SUBMIT_RMW_READ 1
 #define SUBMIT_WRITE 2
 
+// Special (ugly) state extracted here ONLY BECAUSE operations in this state
+// have to be woken up from the etcd callback (they are waiting for the PG epoch bump)
+#define PG_EPOCH_WAIT_STATE 10
+
 #define OP_DATA_DEGRADED 1
 #define OP_DATA_ENOENT_OK 2
 #define OP_DATA_SKIP_VER_CHECK 4
@@ -20,6 +24,7 @@ struct unstable_osd_num_t
     int start, len;
 };
 
+struct osd_recovery_op_t;
 struct osd_primary_op_data_t
 {
     int st = 0;
@@ -35,6 +40,8 @@ struct osd_primary_op_data_t
     osd_op_t *subops = NULL;
     osd_num_t *prev_set = NULL;
     pg_osd_set_state_t *object_state = NULL;
+    // osd_recovery_op_t pointer for OSD_OP_TOMB_CLEANUP
+    osd_recovery_op_t *recovery_op = NULL;
 
     union
     {
@@ -42,6 +49,8 @@ struct osd_primary_op_data_t
         {
             // for sync. oops, requires freeing
             std::vector<unstable_osd_num_t> *unstable_write_osds;
+            // delete floors armed not later than this were covered by this sync
+            uint64_t del_seq_snapshot;
             pool_pg_num_t *dirty_pgs;
             int dirty_pg_count;
             osd_num_t *dirty_osds;

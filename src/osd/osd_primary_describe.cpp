@@ -216,7 +216,10 @@ void osd_t::continue_primary_list(osd_op_t *cur_op)
         std::set<object_id> oids;
         obj_ver_id *rbuf = (obj_ver_id*)bs_op->buf;
         uint64_t total_count = bs_op->retval;
-        for (uint64_t i = 0; i < total_count; i++)
+        // Tombstones mean "absent here" - don't count them as existing objects.
+        // Objects that still have stale copies on other OSDs will be re-added via
+        // the state dict below.
+        for (uint64_t i = 0; i < total_count - bs_op->tombstone_count; i++)
         {
             oids.insert(rbuf[i].oid);
         }

@@ -629,7 +629,7 @@ void* alloc_read_buffer(osd_rmw_stripe_t *stripes, int read_pg_size, uint64_t ad
 
 void* calc_rmw(void *request_buf, osd_rmw_stripe_t *stripes, osd_num_t *read_osd_set,
     uint64_t pg_size, uint64_t pg_minsize, uint64_t pg_cursize, osd_num_t *write_osd_set,
-    uint64_t chunk_size, uint32_t bitmap_size)
+    uint64_t chunk_size, uint32_t bitmap_size, int zero_missing)
 {
     // Generic parity modification (read-modify-write) algorithm
     // Read -> Reconstruct missing chunks -> Calc parity chunks -> Write
@@ -708,7 +708,9 @@ void* calc_rmw(void *request_buf, osd_rmw_stripe_t *stripes, osd_num_t *read_osd
             }
         }
     }
-    if (pg_cursize < pg_size)
+    // Under zero_missing the absent roles hold recorded zeroes: the caller
+    // zeroes and flags the rows itself, no reconstruction sources are needed
+    if (pg_cursize < pg_size && !zero_missing)
     {
         // Some stripe(s) are missing, so we need to read parity
         for (int role = 0; role < pg_size; role++)

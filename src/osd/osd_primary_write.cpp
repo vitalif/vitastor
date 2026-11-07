@@ -25,7 +25,9 @@ bool osd_t::check_write_queue(osd_op_t *cur_op, pg_t & pg)
         pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
         return false;
     }
-    // Check if actions are pending for this object
+    // Check if actions are pending for this object: uncommitted flushes. A
+    // running tombstone cleanup needs no special marker: it is an operation
+    // in this very queue, so the collision check below parks writers behind it
     if ((pg.state & PG_HAS_UNCLEAN) && has_flush_actions(pg, op_data->oid))
     {
         pg.write_queue.emplace(op_data->oid, cur_op);
@@ -71,6 +73,9 @@ void osd_t::continue_primary_write(osd_op_t *cur_op)
         return;
     }
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    // Set when the head is a recorded deletion; only paths that run retry_1
+    // read it, and retry_1 always assigns it first
+    int tomb_head;
     auto & pg = *cur_op->op_data->pg;
     if (op_data->st == 1)      goto resume_1;
     else if (op_data->st == 2) goto resume_2;
@@ -93,23 +98,24 @@ resume_1:
     // Determine blocks to read and write
     // Missing chunks are allowed to be overwritten even in incomplete objects
     // FIXME: Allow to do small writes to the old (degraded/misplaced) OSD set for lower performance impact
+    pg_osd_set_state_t *old_state;
+    old_state = op_data->object_state;
     op_data->prev_set = get_object_osd_set(pg, op_data->oid, &op_data->object_state);
-    if (op_data->object_state)
+    if (op_data->object_state != old_state)
     {
-        // Protect object_state from being freed by a parallel read operation changing it
-        op_data->object_state->ref_count++;
+        if (old_state)
+            deref_object_state(pg, &old_state, true);
+        if (op_data->object_state)
+        {
+            // Protect object_state from being freed by a parallel read operation changing it
+            op_data->object_state->ref_count++;
+        }
     }
 retry_1:
-    // A retry of a mark-corrupted round must not carry the marks and counters of
-    // the failed one: a stale not_exists would erase a chunk that answers fine now
-    for (int role = 0; role < op_data->stripe_count; role++)
-    {
-        op_data->stripes[role].read_error = false;
-        op_data->stripes[role].not_exists = false;
-        op_data->stripes[role].osd_num = 0;
-    }
-    op_data->done = op_data->errors = op_data->drops = op_data->errcode = 0;
-    op_data->fact_ver = 0;
+    // A recorded deletion is its own head: the state cache (kept current by
+    // peering adoption and by every settled write) already holds the exact
+    // version that any write over it must land above
+    tomb_head = op_data->object_state && (op_data->object_state->state & OBJ_TOMB);
     op_data->flags &= ~(uint32_t)OP_DATA_ENOENT_OK;
     if (pg.scheme == POOL_SCHEME_REPLICATED)
     {
@@ -137,7 +143,8 @@ retry_1:
     {
         assert(!cur_op->rmw_buf);
         cur_op->rmw_buf = calc_rmw(cur_op->buf, op_data->stripes, op_data->prev_set,
-            pg.pg_size, pg.pg_data_size, pg.pg_cursize, pg.cur_set.data(), bs_block_size, clean_entry_bitmap_size);
+            pg.pg_size, pg.pg_data_size, pg.pg_cursize, pg.cur_set.data(), bs_block_size, clean_entry_bitmap_size,
+            tomb_head);
         if (!cur_op->rmw_buf)
         {
             // Refuse partial overwrite of an incomplete object
@@ -149,8 +156,39 @@ retry_1:
     {
         op_data->flags |= OP_DATA_ENOENT_OK;
     }
-    // Read required blocks
-    submit_primary_subops(SUBMIT_RMW_READ, UINT64_MAX, op_data->prev_set, cur_op);
+    if (tomb_head)
+    {
+        // For a tombstone, only check 1 PG member to read version and NEVER read data
+        for (int role = 0; role < op_data->stripe_count; role++)
+        {
+            osd_rmw_stripe_t *sl = &op_data->stripes[role];
+            if (sl->read_buf && sl->read_start < sl->read_end)
+            {
+                memset(sl->read_buf, 0, sl->read_end - sl->read_start);
+                sl->not_exists = true;
+            }
+        }
+        int chosen = -1;
+        for (int role = 0; role < pg.pg_size; role++)
+        {
+            if (op_data->prev_set[role] == this->osd_num || op_data->prev_set[role] != 0 && chosen == -1)
+                chosen = role;
+        }
+        assert(chosen >= 0);
+        op_data->fact_ver = 0;
+        op_data->done = op_data->errors = op_data->drops = op_data->errcode = 0;
+        op_data->n_subops = 1;
+        op_data->subops = new osd_op_t[1];
+        osd_rmw_stripe_t lookup_stripe = (osd_rmw_stripe_t){
+            .osd_num = op_data->prev_set[chosen],
+            .role = chosen,
+        };
+        submit_primary_subop(cur_op, &op_data->subops[0], &lookup_stripe, false, op_data->oid.inode, UINT64_MAX, false);
+    }
+    else
+    {
+        submit_primary_subops(SUBMIT_RMW_READ, UINT64_MAX, op_data->prev_set, cur_op);
+    }
 resume_2:
     if (op_data->n_subops > 0)
     {
@@ -172,6 +210,22 @@ resume_3:
                 {
                     free(cur_op->rmw_buf);
                     cur_op->rmw_buf = NULL;
+                }
+                // A retry of a mark-corrupted round must not carry the marks and counters of
+                // the failed one: a stale not_exists would erase a chunk that answers fine now
+                for (int role = 0; role < op_data->stripe_count; role++)
+                {
+                    op_data->stripes[role].read_error = false;
+                    op_data->stripes[role].not_exists = false;
+                    // calc_rmw re-plans missing too: a stale flag would make the RS
+                    // decoder rebuild a row that this round reads or zeroes as a fact
+                    op_data->stripes[role].missing = false;
+                    op_data->stripes[role].osd_num = 0;
+                    // Drop the previous round's read plan too: its buffer is freed below
+                    // when the state changed, and the dispatch below recomputes everything
+                    op_data->stripes[role].read_start = 0;
+                    op_data->stripes[role].read_end = 0;
+                    op_data->stripes[role].read_buf = NULL;
                 }
                 goto retry_1;
             }
@@ -232,54 +286,13 @@ resume_3:
             calc_rmw_parity_ec(op_data->stripes, pg.pg_size, pg.pg_data_size, op_data->prev_set, pg.cur_set.data(), bs_block_size, clean_entry_bitmap_size);
         }
     }
-    // Send writes
-    op_data->orig_ver = op_data->fact_ver;
-    if ((op_data->fact_ver >> (64-PG_EPOCH_BITS)) < pg.epoch)
-    {
-        op_data->target_ver = ((uint64_t)pg.epoch << (64-PG_EPOCH_BITS)) | 1;
-    }
-    else
-    {
-        if ((op_data->fact_ver & (((uint64_t)1 << (64-PG_EPOCH_BITS)) - 1)) == (((uint64_t)1 << (64-PG_EPOCH_BITS)) - 1))
-        {
-            assert(pg.epoch != (((uint64_t)1 << PG_EPOCH_BITS)-1));
-            pg.epoch++;
-        }
-        op_data->target_ver = op_data->fact_ver + 1;
-    }
-    if (pg.epoch > pg.reported_epoch)
-    {
-        // Report newer epoch before writing
-        if (pg.epoch > pg.reporting_epoch)
-        {
-            // FIXME: We don't have to report all changed PG states here
-            this->pg_state_dirty.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
-            if (pg.state != PG_ACTIVE)
-            {
-                // Check that current OSD set is in history and/or add it there
-                std::vector<osd_num_t> history_set;
-                for (auto peer_osd: pg.cur_set)
-                    if (peer_osd != 0)
-                        history_set.push_back(peer_osd);
-                std::sort(history_set.begin(), history_set.end());
-                auto it = std::lower_bound(pg.target_history.begin(), pg.target_history.end(), history_set);
-                if (it == pg.target_history.end() || *it != history_set)
-                {
-                    pg.target_history.insert(it, history_set);
-                    // Like in peering: otherwise the PG reconciling loop sees the old history and stops the PG
-                    st_cli->pool_config[pg.pool_id].pg_config[pg.pg_num].target_history = pg.target_history;
-                }
-            }
-            pg.history_changed = true;
-            report_pg_states();
-        }
+    // Allocate a version and send writes
+    alloc_write_ver(pg, op_data);
 resume_10:
-        if (pg.epoch > pg.reported_epoch)
-        {
-#define PG_EPOCH_WAIT_STATE 10
-            op_data->st = PG_EPOCH_WAIT_STATE;
-            return;
-        }
+    if (report_epoch(pg))
+    {
+        op_data->st = PG_EPOCH_WAIT_STATE;
+        return;
     }
     if (!(pg.state & PG_ACTIVE))
     {
@@ -399,7 +412,7 @@ resume_12:
         }
         // We must forget the unclean state of the object before deleting it
         // so the next reads don't accidentally read a deleted version
-        // And it should be done at the same time as the removal of the version override
+        // And it should be done at the same time as the removal of the version override.
         if (remove_object_from_state(op_data->oid, &op_data->object_state, pg, false))
         {
             changed = true;
@@ -432,6 +445,7 @@ resume_7:
     if (op_data->orig_ver == 0)
     {
         // Object is created
+        // FIXME check tombstone behaviour here
         pg.clean_count++;
         pg.total_count++;
     }
@@ -473,6 +487,11 @@ resume_8:
 resume_9:
             if (op_data->errors > 0)
             {
+                if (op_data->subops)
+                {
+                    delete[] op_data->subops;
+                    op_data->subops = NULL;
+                }
                 cur_op->reply.hdr.retval = op_data->errcode;
                 goto continue_others;
             }
@@ -541,7 +560,7 @@ void osd_t::on_change_pg_history_hook(pool_id_t pool_id, pg_num_t pg_num)
                 if (op_it != pg.write_queue.end() &&
                     op_it->second->op_data->st == PG_EPOCH_WAIT_STATE)
                 {
-                    continue_primary_write(op_it->second);
+                    pg_continue_queued_op(op_it->second);
                 }
             }
         }
