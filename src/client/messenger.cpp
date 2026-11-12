@@ -94,8 +94,15 @@ void osd_messenger_t::init()
     {
         init_iothreads();
     }
+    clock_gettime(CLOCK_MONOTONIC, &keepalive_last);
     keepalive_timer_id = tfd->set_timer(1000, true, [this](int)
     {
+        timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        if (keepalive_catch_up(now))
+        {
+            return;
+        }
         std::vector<uint64_t> clients_to_stop;
         std::vector<osd_op_t*> ops_to_send;
         auto cl_it = clients.begin();
@@ -175,6 +182,24 @@ void osd_messenger_t::init()
     });
 }
 
+bool osd_messenger_t::keepalive_catch_up(const timespec & now)
+{
+    int64_t since_ms = (int64_t)(now.tv_sec - keepalive_last.tv_sec)*1000 +
+        (now.tv_nsec - keepalive_last.tv_nsec)/1000000;
+    keepalive_last = now;
+    if (since_ms < 100)
+    {
+        // Catch-up call of the same wakeup
+        return true;
+    }
+    if (since_ms >= 2000 && log_level > 0)
+    {
+        // The timer period is 1 s, the rest is the stall
+        fprintf(stderr, "Event loop was blocked for about %jd ms, keepalive counted it as one tick\n",
+            (intmax_t)(since_ms - 1000));
+    }
+    return false;
+}
 osd_messenger_t::~osd_messenger_t()
 {
     if (keepalive_timer_id >= 0)

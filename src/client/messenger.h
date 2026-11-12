@@ -219,6 +219,7 @@ protected:
     friend struct osd_client_t;
 
     int keepalive_timer_id = -1;
+    timespec keepalive_last = {};
 
     uint32_t receive_buffer_size = 0;
     int peer_connect_interval = 0;
@@ -314,6 +315,7 @@ public:
     void connect_peer(osd_num_t osd_num, json11::Json peer_state);
     void stop_client(uint64_t client_id, bool force_delete = false);
     void destroy_client(osd_client_t *cl);
+    bool keepalive_catch_up(const timespec & now);
     void outbox_push(osd_op_t *cur_op);
     std::function<void(osd_op_t*)> exec_op;
     std::function<void(osd_num_t)> repeer_pgs;

@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
@@ -162,8 +163,89 @@ static void test_stop_client_with_stuck_send(ring_loop_t *ringloop, bool zerocop
     printf("test_stop_client_with_stuck_send(%s) passed\n", zerocopy ? "zerocopy" : "copy");
 }
 
+static timespec ts_ms(int64_t ms)
+{
+    return (timespec){ .tv_sec = ms/1000, .tv_nsec = (ms%1000)*1000000 };
+}
+
+// Keepalive must count at most one tick per event loop wakeup (USTOR-4408)
+static void test_keepalive_catch_up()
+{
+    printf("test_keepalive_catch_up\n");
+    osd_messenger_t *msgr = new osd_messenger_t();
+    msgr->parse_config(json11::Json::object { { "log_level", 1 } });
+    struct { int64_t at_ms; bool skip; } steps[] = {
+        { 100000, false }, // first call
+        { 101000, false }, // regular 1s ticks
+        { 102000, false },
+        { 103600, false }, // tick delayed by 600 ms
+        { 104000, false }, // next on-time tick 400 ms later is counted too
+        { 115000, false }, // event loop was blocked for 11s: one tick
+        { 115000, true },  // catch-up calls of the same wakeup
+        { 115001, true },
+        { 115002, true },
+        { 116000, false }, // regular ticks again
+        { 119000, false }, // chronic stalls: one tick per stall,
+        { 119001, true },
+        { 122000, false }, // so a dead peer is still detected
+        { 122001, true },
+        { 125000, false },
+    };
+    for (auto & s: steps)
+    {
+        bool skip = msgr->keepalive_catch_up(ts_ms(s.at_ms));
+        if (skip != s.skip)
+        {
+            printf("  at %jd ms: expected %s, got %s\n", (intmax_t)s.at_ms,
+                s.skip ? "skip" : "count", skip ? "skip" : "count");
+            assert(skip == s.skip);
+        }
+    }
+    delete msgr;
+}
+
+// The same with the real timerfd_manager: after a 3s stall it fires the 1s timer
+// several times in one wakeup, only one of them must be counted
+static void test_keepalive_after_stall()
+{
+    printf("test_keepalive_after_stall\n");
+    int timer_fd = -1;
+    std::function<void(int, int)> timer_handler;
+    timerfd_manager_t *tfd = new timerfd_manager_t([&](int fd, bool wr, std::function<void(int, int)> cb)
+    {
+        timer_fd = fd;
+        timer_handler = cb;
+    });
+    osd_messenger_t *msgr = new osd_messenger_t();
+    // As init() does
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    msgr->keepalive_catch_up(now);
+    int fired = 0, counted = 0;
+    tfd->set_timer(1000, true, [&](int)
+    {
+        timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        fired++;
+        if (!msgr->keepalive_catch_up(now))
+            counted++;
+    });
+    sleep(3);
+    pollfd pfd = { .fd = timer_fd, .events = POLLIN };
+    int r = poll(&pfd, 1, 2000);
+    assert(r == 1);
+    timer_handler(timer_fd, POLLIN);
+    printf("  timer fired %d times in one wakeup, %d counted\n", fired, counted);
+    assert(fired >= 2);
+    assert(counted == 1);
+    delete msgr;
+    delete tfd;
+}
+
 int main(int narg, char *args[])
 {
+    test_keepalive_catch_up();
+    test_keepalive_after_stall();
     ring_loop_t *ringloop;
     try
     {
