@@ -47,10 +47,12 @@ bool blockstore_impl_t::submit_fsyncs(int & wait_count)
     {
         if (data->res != 0)
             disk_error_abort("sync meta", data->res, 0);
+        fsyncs_inflight--;
         wait_count--;
         assert(wait_count >= 0);
-        if (!wait_count)
-            ringloop->wakeup();
+        // Always wake up - syncs waiting for somebody else's fsync to complete
+        // must retry as soon as any fsync finishes
+        ringloop->wakeup();
     };
     if (unsynced_meta_write_count > 0 && !dsk.disable_meta_fsync)
     {
@@ -62,6 +64,7 @@ bool blockstore_impl_t::submit_fsyncs(int & wait_count)
         data->iov = { 0 };
         data->callback = cb;
         wait_count++;
+        fsyncs_inflight++;
     }
     if (unsynced_buffer_write_count > 0 && !dsk.disable_journal_fsync &&
         (!unsynced_meta_write_count || dsk.journal_fd != dsk.meta_fd))
@@ -74,6 +77,7 @@ bool blockstore_impl_t::submit_fsyncs(int & wait_count)
         data->iov = { 0 };
         data->callback = cb;
         wait_count++;
+        fsyncs_inflight++;
     }
     if (unsynced_data_write_count > 0 && !dsk.disable_data_fsync &&
         (!unsynced_meta_write_count || dsk.data_fd != dsk.meta_fd) &&
@@ -87,6 +91,7 @@ bool blockstore_impl_t::submit_fsyncs(int & wait_count)
         data->iov = { 0 };
         data->callback = cb;
         wait_count++;
+        fsyncs_inflight++;
     }
     unsynced_data_write_count = 0;
     unsynced_buffer_write_count = 0;
@@ -107,7 +112,16 @@ int blockstore_impl_t::do_sync(blockstore_op_t *op, int base_state)
     }
     if (!has_unsynced())
     {
-        // We can return immediately because sync only syncs previous writes
+        if (fsyncs_inflight > 0)
+        {
+            // Counters were already zeroed by the previous sync/stabilize, but its
+            // fsync is still in flight and our writes may be inside it. Completing
+            // now would falsely promise durability - wait for the fsync to finish
+            // and re-check. The fsync completion callback wakes the loop up
+            return 0;
+        }
+        // Nothing is unsynced and no fsync is in flight - we can return immediately
+        // because sync only syncs previous writes
         unsynced_data_write_count = unsynced_buffer_write_count = unsynced_meta_write_count = 0;
         return 2;
     }

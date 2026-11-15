@@ -112,6 +112,11 @@ public:
     // still own their private state, including the read vector - see the destructor
     robin_hood::unordered_flat_set<blockstore_op_t*> reads_in_flight;
     int unsynced_data_write_count = 0, unsynced_buffer_write_count = 0, unsynced_meta_write_count = 0;
+    // Fsyncs submitted but not yet completed. The counters are zeroed at submission,
+    // so a zero counter does not mean everything is durable - a previous sync or
+    // stabilize may still have its fsync in flight. Syncs must wait for it instead
+    // of falsely reporting success
+    int fsyncs_inflight = 0;
     int unsynced_queued_ops = 0;
 
     std::vector<uint32_t> pending_modified_blocks;

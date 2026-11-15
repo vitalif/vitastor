@@ -1028,6 +1028,107 @@ static void test_padded_csum_sparse_leading_hole()
     free(op2.buf);
 }
 
+// A sync must not complete on zeroed unsynced counters while the journal
+// flusher's fsync is still in flight: the counters were zeroed at that
+// fsync's submission, but its data - possibly including this sync's writes -
+// is not durable yet, so completing would falsely promise durability
+static void test_fsync_sync_waits_prev_fsync()
+{
+    printf("\n-- test_fsync_sync_waits_prev_fsync\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    test.config["disable_data_fsync"] = "0";
+    test.config["disable_meta_fsync"] = "0";
+    test.config["immediate_commit"] = "none";
+    test.init();
+
+    // A volatile write so that the flusher has a journal record to fsync
+    printf("sending volatile write\n");
+    blockstore_op_t op = {};
+    op.opcode = BS_OP_WRITE;
+    op.oid = { .inode = 1, .stripe = 0 };
+    op.version = 1;
+    op.offset = 16384;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, op.len);
+    memset(op.buf, 0xaa, op.len);
+    test.exec_op(&op);
+    assert(op.retval == op.len);
+
+    std::vector<ring_data_t*> fsyncs;
+    bool hold_fsyncs = false;
+    test.sqe_handler = [&](io_uring_sqe *sqe)
+    {
+        if (hold_fsyncs && sqe->opcode == IORING_OP_FSYNC)
+        {
+            // Execute the fsync on the mock disk but pause its completion
+            bool ok = (sqe->fd == MOCK_DATA_FD ? test.data_disk
+                : test.meta_disk)->submit(sqe);
+            assert(ok);
+            fsyncs.push_back((ring_data_t*)sqe->user_data);
+            return true;
+        }
+        return false;
+    };
+
+    // Stabilize the write: the journal flusher takes the unsynced counters
+    // over (zeroing them) and submits its fsync - hold that fsync
+    printf("stabilizing, holding the flusher fsync\n");
+    hold_fsyncs = true;
+    blockstore_op_t stable = {};
+    stable.opcode = BS_OP_STABLE;
+    stable.oid = { .inode = 1, .stripe = 0 };
+    stable.version = 1;
+    stable.len = 1;
+    stable.buf = (uint8_t*)malloc(4096);
+    *(obj_ver_id*)stable.buf = {
+        .oid = { .inode = 1, .stripe = 0 },
+        .version = 1,
+    };
+    bool stable_done = false;
+    stable.callback = [&](blockstore_op_t *op) { stable_done = true; };
+    test.bs->enqueue_op(&stable);
+    for (int iters = 0; !fsyncs.size() && iters < 1000000; iters++)
+        test.ringloop->loop();
+    assert(fsyncs.size() >= 1);
+
+    // Sync now sees zeroed counters. The held fsync covers the write, so
+    // the sync must wait for it. Without the fix it completes right here,
+    // acknowledging durability the held fsync has not delivered yet
+    printf("sending sync while the flusher fsync is in flight\n");
+    bool done2 = false;
+    int inflight_at_done2 = -1;
+    blockstore_op_t sync2 = {};
+    sync2.opcode = BS_OP_SYNC;
+    sync2.callback = [&](blockstore_op_t *op)
+    {
+        done2 = true;
+        inflight_at_done2 = test.bs->fsyncs_inflight;
+    };
+    test.bs->enqueue_op(&sync2);
+    for (int i = 0; i < 1000; i++)
+        test.ringloop->loop();
+    if (done2)
+        printf("BUG: sync completed while its data was inside an unfinished fsync\n");
+    assert(!done2);
+
+    // Let the flusher fsync complete - the sync must finish now
+    test.ringloop->mark_completed(fsyncs[0]);
+    fsyncs.erase(fsyncs.begin());
+    hold_fsyncs = false;
+    for (int iters = 0; !done2 && iters < 1000000; iters++)
+        test.ringloop->loop();
+    assert(done2);
+    assert(stable_done);
+    assert(inflight_at_done2 == 0);
+    assert(sync2.retval == 0);
+
+    test.sqe_handler = nullptr;
+    free(op.buf);
+    free(stable.buf);
+}
+
 static void test_list_limit()
 {
     printf("\n-- test_list_limit\n");
@@ -2203,6 +2304,7 @@ int main(int narg, char *args[])
     test_compact_rollback();
     test_fsync_almost_batch_big();
     test_fsync_batch_big();
+    test_fsync_sync_waits_prev_fsync();
     test_list_limit();
     test_write_no_space_eagain();
     test_write_stays_in_same_meta_block();
