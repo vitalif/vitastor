@@ -67,7 +67,12 @@ cluster_client_t::cluster_client_t(ring_loop_t *ringloop, timerfd_manager_t *tfd
     st_cli->on_change_pg_state_hook = [this](pool_id_t pool_id, pg_num_t pg_num, osd_num_t prev_primary) { on_change_pg_state_hook(pool_id, pg_num, prev_primary); };
     st_cli->on_change_node_placement_hook = [this]() { on_change_node_placement_hook(); };
     st_cli->on_load_pgs_hook = [this](bool success) { on_load_pgs_hook(success); };
-    st_cli->on_reload_hook = [this]() { this->st_cli->load_global_config(); };
+    st_cli->on_reload_hook = [this]()
+    {
+        // Reloads only happen after start: retry etcd errors, don't fail the running client
+        this->st_cli->infinite_start = true;
+        this->st_cli->load_global_config();
+    };
     st_cli->on_inode_change_hook = [this](uint64_t inode, bool removed) { on_change_inode_hook(inode, removed); };
     st_cli->on_fatal_error_hook = msgr->on_fatal_error_hook;
 
