@@ -173,7 +173,7 @@ static void test_keepalive_catch_up()
 {
     printf("test_keepalive_catch_up\n");
     osd_messenger_t *msgr = new osd_messenger_t();
-    msgr->parse_config(json11::Json::object { { "log_level", 1 } });
+    msgr->parse_config(json11::Json::object { { "log_level", 1 } }, true);
     struct { int64_t at_ms; bool skip; } steps[] = {
         { 100000, false }, // first call
         { 101000, false }, // regular 1s ticks
