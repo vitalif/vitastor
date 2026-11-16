@@ -264,7 +264,11 @@ resume_3:
                 std::sort(history_set.begin(), history_set.end());
                 auto it = std::lower_bound(pg.target_history.begin(), pg.target_history.end(), history_set);
                 if (it == pg.target_history.end() || *it != history_set)
+                {
                     pg.target_history.insert(it, history_set);
+                    // Like in peering: otherwise the PG reconciling loop sees the old history and stops the PG
+                    st_cli->pool_config[pg.pool_id].pg_config[pg.pg_num].target_history = pg.target_history;
+                }
             }
             pg.history_changed = true;
             report_pg_states();
