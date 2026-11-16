@@ -446,6 +446,43 @@ void osd_t::scrub_check_results(osd_op_t *cur_op)
     }
     if (!total)
     {
+        pg_osd_set_state_t *object_state = NULL;
+        get_object_osd_set(*op_data->pg, op_data->oid, &object_state);
+        if (object_state != op_data->object_state)
+        {
+            // Object state changed in between by a parallel I/O operation
+            return;
+        }
+        int left = 0;
+        if (object_state)
+        {
+            for (auto & chunk: object_state->osd_set)
+            {
+                if (chunk.loc_bad & LOC_OUTDATED)
+                    left++;
+            }
+        }
+        if (left > 0)
+        {
+            // All parts of the target version are deleted manually, but older ones are left:
+            // continue_primary_scrub() learns their versions and recalculates the object state
+            op_data->scrub_parts = (obj_ver_osd_t*)calloc_or_die(left, sizeof(obj_ver_osd_t));
+            op_data->scrub_part_count = 0;
+            for (auto & chunk: object_state->osd_set)
+            {
+                if (chunk.loc_bad & LOC_OUTDATED)
+                {
+                    op_data->scrub_parts[op_data->scrub_part_count++] = (obj_ver_osd_t){
+                        .osd_num = chunk.osd_num,
+                        .oid = {
+                            .inode = op_data->oid.inode,
+                            .stripe = op_data->oid.stripe | (op_data->pg->scheme == POOL_SCHEME_REPLICATED ? 0 : chunk.role),
+                        },
+                    };
+                }
+            }
+            return;
+        }
         // Object is deleted manually from all OSDs, forget it
         printf(
             "[PG %u/%u] Scrub detected a deleted object %jx:%jx\n",
@@ -453,7 +490,7 @@ void osd_t::scrub_check_results(osd_op_t *cur_op)
             op_data->oid.inode, op_data->oid.stripe
         );
         remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, false);
-        deref_object_state(*op_data->pg, &op_data->object_state, true);
+        deref_object_state(*op_data->pg, &op_data->object_state, false);
         return;
     }
     if (op_data->pg->scheme == POOL_SCHEME_REPLICATED)
@@ -650,6 +687,121 @@ void osd_t::scrub_check_results(osd_op_t *cur_op)
     });
 }
 
+// Ask OSDs for versions of the parts left in scrub_parts. Returns false if all of them are local
+bool osd_t::submit_scrub_version_subops(osd_op_t *cur_op)
+{
+    osd_primary_op_data_t *op_data = cur_op->op_data;
+    int remote = 0;
+    for (int i = 0; i < op_data->scrub_part_count; i++)
+    {
+        obj_ver_osd_t & part = op_data->scrub_parts[i];
+        if (part.osd_num == this->osd_num)
+            bs->read_bitmap(part.oid, UINT64_MAX, NULL, &part.version);
+        else
+            remote++;
+    }
+    op_data->done = op_data->errors = op_data->errcode = 0;
+    op_data->n_subops = remote;
+    op_data->st = 3;
+    if (!remote)
+    {
+        return false;
+    }
+    op_data->subops = new osd_op_t[remote];
+    // The last subop may complete the operation, so op_data is not touched after it's submitted
+    for (int i = 0, subop_idx = 0; subop_idx < remote; i++)
+    {
+        obj_ver_osd_t *part = &op_data->scrub_parts[i];
+        if (part->osd_num == this->osd_num)
+            continue;
+        osd_op_t *subop = &op_data->subops[subop_idx++];
+        subop->op_type = OSD_OP_OUT;
+        subop->buf = malloc_or_die(sizeof(obj_ver_id));
+        *(obj_ver_id*)subop->buf = (obj_ver_id){ .oid = part->oid, .version = UINT64_MAX };
+        subop->req = (osd_any_op_t){
+            .sec_read_bmp = {
+                .header = {
+                    .magic = SECONDARY_OSD_OP_MAGIC,
+                    .opcode = OSD_OP_SEC_READ_BMP,
+                },
+                .len = sizeof(obj_ver_id),
+            }
+        };
+        subop->callback = [this, cur_op, part](osd_op_t *subop)
+        {
+            if (subop->reply.hdr.retval == 8 + clean_entry_bitmap_size)
+                memcpy(&part->version, subop->buf, 8);
+            handle_primary_subop(subop, cur_op);
+        };
+        submit_to_osd(subop, part->osd_num);
+    }
+    return true;
+}
+
+// Recalculate the object state from the parts left: the newest version becomes the target,
+// like in peering, older ones stay outdated, and parts which are gone are removed
+void osd_t::scrub_recalc_state(osd_op_t *cur_op)
+{
+    osd_primary_op_data_t *op_data = cur_op->op_data;
+    uint64_t target_ver = 0;
+    for (int i = 0; i < op_data->scrub_part_count; i++)
+    {
+        if (op_data->scrub_parts[i].version > target_ver)
+            target_ver = op_data->scrub_parts[i].version;
+    }
+    if (!target_ver)
+    {
+        printf(
+            "[PG %u/%u] Scrub detected a deleted object %jx:%jx\n",
+            INODE_POOL(op_data->oid.inode), op_data->pg_num, op_data->oid.inode, op_data->oid.stripe
+        );
+        pg_osd_set_state_t *object_state = NULL;
+        get_object_osd_set(*op_data->pg, op_data->oid, &object_state);
+        if (object_state == op_data->object_state)
+        {
+            remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, false);
+            deref_object_state(*op_data->pg, &op_data->object_state, false);
+        }
+        return;
+    }
+    printf(
+        "[PG %u/%u] Scrub detected deleted parts of object %jx:%jx, recalculating its state from version %ju\n",
+        INODE_POOL(op_data->oid.inode), op_data->pg_num, op_data->oid.inode, op_data->oid.stripe, target_ver
+    );
+    op_data->object_state = mark_object(*op_data->pg, op_data->oid, op_data->object_state, false, [op_data, target_ver](pg_osd_set_t & new_set)
+    {
+        int changes = 0;
+        for (int i = new_set.size()-1; i >= 0; i--)
+        {
+            uint64_t version = 0;
+            if (new_set[i].loc_bad & LOC_OUTDATED)
+            {
+                for (int j = 0; j < op_data->scrub_part_count; j++)
+                {
+                    if (op_data->scrub_parts[j].osd_num == new_set[i].osd_num &&
+                        (op_data->scrub_parts[j].oid.stripe & STRIPE_MASK) == (op_data->pg->scheme == POOL_SCHEME_REPLICATED ? 0 : new_set[i].role))
+                    {
+                        version = op_data->scrub_parts[j].version;
+                        break;
+                    }
+                }
+            }
+            if (!version)
+            {
+                // Target version parts are checked by scrub as deleted, other parts are gone
+                new_set.erase(new_set.begin()+i, new_set.begin()+i+1);
+                changes++;
+            }
+            else if (version == target_ver)
+            {
+                new_set[i].loc_bad &= ~LOC_OUTDATED;
+                changes++;
+            }
+        }
+        return changes;
+    });
+}
+
 void osd_t::continue_primary_scrub(osd_op_t *cur_op)
 {
     if (!cur_op->op_data && !prepare_primary_rw(cur_op))
@@ -658,6 +810,10 @@ void osd_t::continue_primary_scrub(osd_op_t *cur_op)
         goto resume_1;
     else if (cur_op->op_data->st == 2)
         goto resume_2;
+    else if (cur_op->op_data->st == 3)
+        goto resume_1;
+    else if (cur_op->op_data->st == 4)
+        goto resume_4;
     submit_scrub_subops(cur_op);
 resume_1:
     return;
@@ -676,6 +832,18 @@ resume_2:
     {
         free(cur_op->op_data->stripes);
         cur_op->op_data->stripes = NULL;
+    }
+    if (cur_op->op_data->scrub_parts && submit_scrub_version_subops(cur_op))
+    {
+        return;
+    }
+resume_4:
+    if (cur_op->op_data->scrub_parts)
+    {
+        if (!cur_op->op_data->errors)
+            scrub_recalc_state(cur_op);
+        free(cur_op->op_data->scrub_parts);
+        cur_op->op_data->scrub_parts = NULL;
     }
     finish_op(cur_op, cur_op->op_data->errcode);
 }

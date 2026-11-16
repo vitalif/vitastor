@@ -62,6 +62,12 @@ struct osd_primary_op_data_t
             int chain_read_count;
             void *chain_info;
         };
+        struct
+        {
+            // for scrub: parts left when no part of the target version is found
+            obj_ver_osd_t *scrub_parts;
+            int scrub_part_count;
+        };
     };
 };
 

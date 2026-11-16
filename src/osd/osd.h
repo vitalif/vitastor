@@ -344,6 +344,8 @@ class osd_t
     bool continue_scrub();
     void submit_scrub_subops(osd_op_t *cur_op);
     void scrub_check_results(osd_op_t *cur_op);
+    bool submit_scrub_version_subops(osd_op_t *cur_op);
+    void scrub_recalc_state(osd_op_t *cur_op);
     void plan_scrub(pg_t & pg, bool report_state = true);
     void schedule_scrub(pg_t & pg);
 

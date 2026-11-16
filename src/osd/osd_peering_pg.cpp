@@ -291,7 +291,8 @@ void pg_obj_state_check_t::finish_object()
     }
     if (ver_end < obj_end)
     {
-        // Check for outdated versions not present in the current target OSD set
+        // The state lists every OSD with any version of the object, each role on an OSD once.
+        // Older pieces on their target OSDs are listed too: if the target version is lost, they're all that is left
         for (int i = ver_end; i < obj_end; i++)
         {
             int j;
@@ -307,7 +308,7 @@ void pg_obj_state_check_t::finish_object()
                     break;
                 }
             }
-            if (j >= osd_set.size() && pg->cur_set[list[i].oid.stripe & STRIPE_MASK] != list[i].osd_num)
+            if (j >= osd_set.size())
             {
                 osd_set.push_back((pg_obj_loc_t){
                     .role = (list[i].oid.stripe & STRIPE_MASK),
