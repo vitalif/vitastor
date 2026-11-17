@@ -382,8 +382,17 @@ void osd_t::submit_scrub_subops(osd_op_t *cur_op)
     // Determine version
     auto vo_it = op_data->pg->ver_override.find(op_data->oid);
     op_data->target_ver = vo_it != op_data->pg->ver_override.end() ? vo_it->second : UINT64_MAX;
-    // Find object state
+    // Find object state and pin it: the entry may be unregistered and freed
+    // while the scrub legs are in flight
+    pg_osd_set_state_t *old_state = op_data->object_state;
     op_data->prev_set = get_object_osd_set(*op_data->pg, op_data->oid, &op_data->object_state);
+    if (op_data->object_state != old_state)
+    {
+        if (old_state)
+            deref_object_state(*op_data->pg, &old_state, true);
+        if (op_data->object_state)
+            op_data->object_state->ref_count++;
+    }
     if (!op_data->object_state)
     {
         op_data->stripe_count = op_data->pg->pg_size;
@@ -495,7 +504,8 @@ void osd_t::scrub_check_results(osd_op_t *cur_op)
             op_data->oid.inode, op_data->oid.stripe
         );
         remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, false);
-        deref_object_state(*op_data->pg, &op_data->object_state, false);
+        deref_object_state(*op_data->pg, &op_data->object_state, true);
+        op_data->object_state = NULL;
         return;
     }
     if (op_data->pg->scheme == POOL_SCHEME_REPLICATED)
@@ -638,8 +648,8 @@ void osd_t::scrub_check_results(osd_op_t *cur_op)
     {
         return;
     }
-    // FIXME: ref = true ideally... because new_state != state is not necessarily true if it's freed and recreated
-    op_data->object_state = mark_object(*op_data->pg, op_data->oid, op_data->object_state, false /*ref*/, [op_data, inconsistent](pg_osd_set_t & new_set)
+    // We hold the state pinned, so the swap transfers the pin to the new state
+    op_data->object_state = mark_object(*op_data->pg, op_data->oid, op_data->object_state, true, [op_data, inconsistent](pg_osd_set_t & new_set)
     {
         // Mark object chunk(s) as corrupted and/or missing and/or inconsistent
         int changes = 0;
@@ -849,6 +859,12 @@ resume_4:
             scrub_recalc_state(cur_op);
         free(cur_op->op_data->scrub_parts);
         cur_op->op_data->scrub_parts = NULL;
+    }
+    if (cur_op->op_data->object_state)
+    {
+        // Release the pin taken when the state was attached
+        deref_object_state(*cur_op->op_data->pg, &cur_op->op_data->object_state, true);
+        cur_op->op_data->object_state = NULL;
     }
     finish_op(cur_op, cur_op->op_data->errcode);
 }

@@ -263,6 +263,11 @@ void osd_t::finish_read_op(osd_op_t *cur_op, int64_t retval)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
     osd_op_t *next_op = NULL;
+    if (op_data && op_data->pg && op_data->object_state)
+    {
+        // Release the pin taken at resume_0
+        deref_object_state(*op_data->pg, &op_data->object_state, true);
+    }
     if (op_data && op_data->pg)
     {
         auto next_it = op_data->pg->write_queue.find(op_data->oid);
@@ -328,9 +333,17 @@ resume_0:
         {
             auto vo_it = pg->ver_override.find(op_data->oid);
             op_data->target_ver = vo_it != pg->ver_override.end() ? vo_it->second : UINT64_MAX;
-            // PG may have degraded or misplaced objects
+            // The state entry may be unregistered and freed while our legs are
+            // in flight (a cleanup or recovery completing), so pin it
             pg_osd_set_state_t *old_state = op_data->object_state;
             op_data->prev_set = get_object_osd_set(*pg, op_data->oid, &op_data->object_state);
+            if (op_data->object_state != old_state)
+            {
+                if (old_state)
+                    deref_object_state(*pg, &old_state, true);
+                if (op_data->object_state)
+                    op_data->object_state->ref_count++;
+            }
         }
         else
         {
@@ -423,10 +436,11 @@ resume_2:
                 pg->write_queue.emplace(op_data->oid, cur_op);
                 return;
             }
-            // I/O or checksum error
-            // FIXME: ref = true ideally... because new_state != state is not necessarily true if it's freed and recreated
-            auto new_object_state = mark_object_corrupted(*pg, op_data->oid, op_data->object_state, op_data->stripes, false);
-            if (new_object_state != op_data->object_state)
+            // I/O or checksum error. We hold the state pinned, so the swap may
+            // transfer the pin to the new state directly
+            pg_osd_set_state_t *prev_state = op_data->object_state;
+            op_data->object_state = mark_object_corrupted(*pg, op_data->oid, op_data->object_state, op_data->stripes, true);
+            if (op_data->object_state != prev_state)
             {
                 free(cur_op->buf);
                 cur_op->buf = NULL;
