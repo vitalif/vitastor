@@ -135,7 +135,8 @@ uint64_t allocator_t::find_free()
         offset += p2;
         p2 = p2 * 64;
     }
-    return addr;
+    // A full single-level mask (size < 64) still has zero bits past the end
+    return addr < size ? addr : UINT64_MAX;
 }
 
 uint64_t allocator_t::get_free_count()

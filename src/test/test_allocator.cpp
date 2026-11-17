@@ -44,5 +44,8 @@ int main(int narg, char *args[])
     alloc_all(8192);
     alloc_all(8062);
     alloc_all(4096);
+    alloc_all(64);
+    alloc_all(63);
+    alloc_all(2);
     return 0;
 }
