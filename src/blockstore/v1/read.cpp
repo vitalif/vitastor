@@ -787,8 +787,8 @@ bool blockstore_impl_t::fulfill_clean_read(blockstore_op_t *read_op, uint64_t & 
     {
         auto & uo = used_clean_objects[clean_loc];
         uo.refs++;
-        if (dsk.csum_block_size && flusher->is_mutated(clean_loc))
-            uo.was_changed = true;
+        PRIV(read_op)->clean_changes = dsk.csum_block_size && flusher->is_mutated(clean_loc)
+            ? UINT64_MAX : uo.changes;
         PRIV(read_op)->clean_loc_used = clean_loc + 1;
     }
     return true;
@@ -1018,9 +1018,9 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
                     else
                     {
                         // BIG_WRITE from journal or clean data
-                        // Do not verify checksums if the data location is/was mutated by flushers
+                        // Do not verify checksums if the data location was mutated by a flush during this read
                         auto & uo = used_clean_objects.at((rv[i].disk_offset / dsk.data_block_size) * dsk.data_block_size);
-                        if (!uo.was_changed)
+                        if (PRIV(op)->clean_changes != UINT64_MAX && uo.changes == PRIV(op)->clean_changes)
                         {
                             verify_clean_padded_checksums(
                                 op, rv[i].disk_offset, rv[i].csum_buf, (rv[i].copy_flags & COPY_BUF_JOURNALED_BIG), iov, n_iov,

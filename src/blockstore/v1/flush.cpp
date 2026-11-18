@@ -543,7 +543,7 @@ resume_2:
             auto uo_it = bs->used_clean_objects.find(clean_loc);
             if (uo_it != bs->used_clean_objects.end())
             {
-                uo_it->second.was_changed = true;
+                uo_it->second.changes++;
             }
             if (!bs->journal.inmemory)
             {

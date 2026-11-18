@@ -78,7 +78,7 @@ struct used_clean_obj_t
 {
     int refs;
     bool was_freed; // was freed by a parallel flush?
-    bool was_changed; // was changed by a parallel flush?
+    uint64_t changes; // number of parallel flushes which changed it while it was used
 };
 
 // https://github.com/algorithm-ninja/cpp-btree
@@ -101,6 +101,8 @@ struct blockstore_op_private_t
 
     // Read
     uint64_t clean_loc_used;
+    // used_clean_obj_t::changes at read start, UINT64_MAX if a flush was already running
+    uint64_t clean_changes;
     std::vector<copy_buffer_t> read_vec;
 
     // Sync, write

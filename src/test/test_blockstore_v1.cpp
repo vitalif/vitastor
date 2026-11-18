@@ -851,6 +851,108 @@ static void test_read_free_clean_loc_used()
     free(read_op.buf);
 }
 
+// A read which starts after a flush has finished must verify checksums even if
+// an older read, which overlapped the flush, still holds the same clean block
+static void test_read_after_flush_verifies_csum()
+{
+    printf("\n-- test_read_after_flush_verifies_csum\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    test.config["data_csum_type"] = "crc32c";
+    test.config["csum_block_size"] = "16384";
+    test.init();
+
+    printf("write v1 0+128k\n");
+    blockstore_op_t op;
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = { .inode = 1, .stripe = 0 };
+    op.version = 1;
+    op.offset = 0;
+    op.len = 128*1024;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, op.len);
+    memset(op.buf, 0xAA, op.len);
+    test.exec_op(&op);
+    assert(op.retval == op.len);
+    test.force_compaction();
+
+    printf("start read A 0+128k and pause its completion\n");
+    ring_data_t *data_read = NULL;
+    uint64_t clean_loc = 0;
+    test.sqe_handler = [&](io_uring_sqe *sqe)
+    {
+        if (sqe->off >= test.dsk().data_offset && sqe->fd == MOCK_DATA_FD && !data_read)
+        {
+            bool ok = test.data_disk->submit(sqe);
+            assert(ok);
+            clean_loc = sqe->off - test.dsk().data_offset;
+            data_read = (ring_data_t*)sqe->user_data;
+            return true;
+        }
+        return false;
+    };
+    blockstore_op_t read_a;
+    read_a.opcode = BS_OP_READ;
+    read_a.oid = op.oid;
+    read_a.version = UINT64_MAX;
+    read_a.offset = 0;
+    read_a.len = 128*1024;
+    read_a.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, read_a.len);
+    bool done_a = false;
+    read_a.callback = [&](blockstore_op_t *op) { done_a = true; };
+    test.bs->enqueue_op(&read_a);
+    while (!data_read)
+        test.ringloop->loop();
+
+    printf("write v2 16k+4k and flush it in place while read A is running\n");
+    op.version = 2;
+    op.offset = 16384;
+    op.len = 4096;
+    memset(op.buf, 0xBB, op.len);
+    test.exec_op(&op);
+    assert(op.retval == op.len);
+    test.force_compaction();
+
+    printf("corrupt clean data at 64k\n");
+    {
+        uint8_t *buf = (uint8_t*)malloc_or_die(4096);
+        memset(buf, 0xCC, 4096);
+        io_uring_sqe sqe = {};
+        ring_data_t data = {};
+        iovec v = { .iov_base = buf, .iov_len = 4096 };
+        sqe.opcode = IORING_OP_WRITEV;
+        sqe.off = test.dsk().data_offset + clean_loc + 65536;
+        sqe.addr = (uint64_t)&v;
+        sqe.len = 1;
+        sqe.user_data = (uint64_t)&data;
+        bool ok = test.data_disk->submit(&sqe);
+        assert(ok);
+        assert(data.res == 4096);
+        free(buf);
+    }
+
+    printf("read B 64k+16k, started after the flush - should fail with -EDOM\n");
+    blockstore_op_t read_b;
+    read_b.opcode = BS_OP_READ;
+    read_b.oid = op.oid;
+    read_b.version = UINT64_MAX;
+    read_b.offset = 65536;
+    read_b.len = 16384;
+    read_b.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, read_b.len);
+    test.exec_op(&read_b);
+    assert(read_b.retval == -EDOM);
+
+    printf("complete read A - it overlapped the flush, so it isn't verified\n");
+    test.ringloop->mark_completed(data_read);
+    while (!done_a)
+        test.ringloop->loop();
+    assert(read_a.retval == read_a.len);
+
+    free(op.buf);
+    free(read_a.buf);
+    free(read_b.buf);
+}
+
 static void test_meta_tail_reload()
 {
     printf("\n-- test_meta_tail_reload\n");
@@ -3031,6 +3133,7 @@ int main(int narg, char *args[])
     test_read_padded_big_write_outside_read();
     test_read_retry_on_ring_full_1M_csum4k_clean();
     test_read_free_clean_loc_used();
+    test_read_after_flush_verifies_csum();
     test_meta_tail_reload();
     test_write_no_space_eagain();
     test_read_bitmap_of_deleted_object();
