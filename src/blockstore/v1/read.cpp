@@ -787,7 +787,7 @@ bool blockstore_impl_t::fulfill_clean_read(blockstore_op_t *read_op, uint64_t & 
     {
         auto & uo = used_clean_objects[clean_loc];
         uo.refs++;
-        PRIV(read_op)->clean_changes = dsk.csum_block_size && flusher->is_mutated(clean_loc)
+        PRIV(read_op)->clean_changes = dsk.csum_block_size > dsk.bitmap_granularity && flusher->is_mutated(clean_loc)
             ? UINT64_MAX : uo.changes;
         PRIV(read_op)->clean_loc_used = clean_loc + 1;
     }
@@ -1048,6 +1048,9 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
             }
             else
             {
+                // Do not verify clean data if its location was mutated by a flush during this read
+                bool clean_changed = PRIV(op)->clean_loc_used && PRIV(op)->clean_changes !=
+                    used_clean_objects.at(PRIV(op)->clean_loc_used-1).changes;
                 for (auto & vec: rv)
                 {
                     if (vec.copy_flags & COPY_BUF_META_BLOCK)
@@ -1059,7 +1062,7 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
                         free_dirty_dyn_data(vec);
                         continue;
                     }
-                    if (vec.csum_buf)
+                    if (vec.csum_buf && ((vec.copy_flags & COPY_BUF_JOURNAL) || !clean_changed))
                     {
                         uint32_t *csum = (uint32_t*)vec.csum_buf;
                         for (size_t p = 0; p < vec.len; p += dsk.csum_block_size, csum++)

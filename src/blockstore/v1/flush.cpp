@@ -601,6 +601,12 @@ resume_2:
         {
             // zero out old metadata entry
             {
+                // Reads of the old location must not verify checksums against the zeroed entry
+                auto uo_it = bs->used_clean_objects.find(old_clean_loc);
+                if (uo_it != bs->used_clean_objects.end())
+                {
+                    uo_it->second.changes++;
+                }
                 clean_disk_entry *old_entry = (clean_disk_entry*)((uint8_t*)meta_old.buf + meta_old.pos*bs->dsk.clean_entry_size);
                 if (old_entry->oid.inode != 0 && old_entry->oid != cur.oid)
                 {

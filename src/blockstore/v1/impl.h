@@ -101,7 +101,7 @@ struct blockstore_op_private_t
 
     // Read
     uint64_t clean_loc_used;
-    // used_clean_obj_t::changes at read start, UINT64_MAX if a flush was already running
+    // used_clean_obj_t::changes at read start, UINT64_MAX if a flush was already running and the read is padded
     uint64_t clean_changes;
     std::vector<copy_buffer_t> read_vec;
 

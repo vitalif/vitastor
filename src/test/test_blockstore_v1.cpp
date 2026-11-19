@@ -852,15 +852,17 @@ static void test_read_free_clean_loc_used()
 }
 
 // A read which starts after a flush has finished must verify checksums even if
-// an older read, which overlapped the flush, still holds the same clean block
-static void test_read_after_flush_verifies_csum()
+// an older read, which overlapped the flush, still holds the same clean block.
+// And that older read must not fail with a false -EDOM, neither when the flush
+// changes the block in place, nor when it moves the object to a new block (big)
+static void test_read_after_flush_verifies_csum(const char *csum_block_size, bool big)
 {
-    printf("\n-- test_read_after_flush_verifies_csum\n");
+    printf("\n-- test_read_after_flush_verifies_csum csum_block_size=%s%s\n", csum_block_size, big ? " big" : "");
 
     bs_test_t test;
     test.default_cfg();
     test.config["data_csum_type"] = "crc32c";
-    test.config["csum_block_size"] = "16384";
+    test.config["csum_block_size"] = csum_block_size;
     test.init();
 
     printf("write v1 0+128k\n");
@@ -904,17 +906,19 @@ static void test_read_after_flush_verifies_csum()
     while (!data_read)
         test.ringloop->loop();
 
-    printf("write v2 16k+4k and flush it in place while read A is running\n");
+    printf("write v2 %s and flush it while read A is running\n", big ? "0+128k" : "16k+4k");
     op.version = 2;
-    op.offset = 16384;
-    op.len = 4096;
+    op.offset = big ? 0 : 16384;
+    op.len = big ? 128*1024 : 4096;
     memset(op.buf, 0xBB, op.len);
     test.exec_op(&op);
     assert(op.retval == op.len);
     test.force_compaction();
 
-    printf("corrupt clean data at 64k\n");
+    // The object is moved by a big write, so there's nothing to corrupt in the old block
+    if (!big)
     {
+        printf("corrupt clean data at 64k\n");
         uint8_t *buf = (uint8_t*)malloc_or_die(4096);
         memset(buf, 0xCC, 4096);
         io_uring_sqe sqe = {};
@@ -931,7 +935,7 @@ static void test_read_after_flush_verifies_csum()
         free(buf);
     }
 
-    printf("read B 64k+16k, started after the flush - should fail with -EDOM\n");
+    printf("read B 64k+16k, started after the flush - should %s\n", big ? "succeed" : "fail with -EDOM");
     blockstore_op_t read_b;
     read_b.opcode = BS_OP_READ;
     read_b.oid = op.oid;
@@ -940,7 +944,7 @@ static void test_read_after_flush_verifies_csum()
     read_b.len = 16384;
     read_b.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, read_b.len);
     test.exec_op(&read_b);
-    assert(read_b.retval == -EDOM);
+    assert(read_b.retval == (big ? (int)read_b.len : -EDOM));
 
     printf("complete read A - it overlapped the flush, so it isn't verified\n");
     test.ringloop->mark_completed(data_read);
@@ -3133,7 +3137,10 @@ int main(int narg, char *args[])
     test_read_padded_big_write_outside_read();
     test_read_retry_on_ring_full_1M_csum4k_clean();
     test_read_free_clean_loc_used();
-    test_read_after_flush_verifies_csum();
+    test_read_after_flush_verifies_csum("16384", false);
+    test_read_after_flush_verifies_csum("16384", true);
+    test_read_after_flush_verifies_csum("4096", false);
+    test_read_after_flush_verifies_csum("4096", true);
     test_meta_tail_reload();
     test_write_no_space_eagain();
     test_read_bitmap_of_deleted_object();
