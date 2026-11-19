@@ -45,6 +45,23 @@ void osd_t::submit_pg_flush_ops(pg_t & pg)
         first = false;
         it++;
     }
+    if (pg.epoch > pg.reported_epoch)
+    {
+        // Flushes wait until the history with the holders of their versions is reported
+        if (pg.epoch > pg.reporting_epoch)
+        {
+            this->pg_state_dirty.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
+            pg.history_changed = true;
+            report_pg_states();
+        }
+        return;
+    }
+    submit_flush_batch(pg);
+}
+
+void osd_t::submit_flush_batch(pg_t & pg)
+{
+    pg_flush_batch_t *fb = pg.flush_batch;
     for (auto & l: fb->rollback_lists)
     {
         if (l.second.size() > 0)

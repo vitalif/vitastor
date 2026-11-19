@@ -110,11 +110,11 @@ void pg_obj_state_check_t::start_object()
 
 void pg_obj_state_check_t::handle_version()
 {
-    // A version becomes target only if it's stable (successfully written to the previous set)
-    // or unstable but full. We could target any recoverable version, but in this case some
-    // client's writes written to OSD set A may actually land on a smaller subset of A.
-    // And then client can't be sure that the pg_minsize guarantee actually holds.
-    if (!target_ver && last_ver != list[list_pos].version && (n_stable > 0 || n_roles >= pg->pg_size))
+    // A version becomes target if it's stable (possibly acked) or unstable but recoverable.
+    // A higher threshold than the history check (pg_data_size) would let a peering without
+    // some holders roll back a version already stabilized on them; holders of unstable
+    // target versions go to the history, so such a peering doesn't activate instead
+    if (!target_ver && last_ver != list[list_pos].version && (n_stable > 0 || n_roles >= pg->pg_data_size))
     {
         target_ver = last_ver;
         ver_end = list_pos;
@@ -178,9 +178,9 @@ void pg_obj_state_check_t::handle_version()
 
 void pg_obj_state_check_t::finish_object()
 {
-    if (!target_ver && (n_stable > 0 || n_roles >= pg->pg_size))
+    if (!target_ver && (n_stable > 0 || n_roles >= pg->pg_data_size))
     {
-        // Stable (possibly acked) or fully materialized unstable - see handle_version()
+        // Stable (possibly acked) or recoverable unstable - see handle_version()
         target_ver = last_ver;
         ver_end = list_pos;
     }
@@ -200,6 +200,7 @@ void pg_obj_state_check_t::finish_object()
     {
         pg->state |= PG_HAS_UNCLEAN;
         std::unordered_map<obj_piece_id_t, obj_piece_ver_t> pieces;
+        bool stabilize_target = false;
         for (int i = obj_start; i < obj_end; i++)
         {
             auto & pcs = pieces[(obj_piece_id_t){ .oid = list[i].oid, .osd_num = list[i].osd_num }];
@@ -232,7 +233,25 @@ void pg_obj_state_check_t::finish_object()
                 {
                     act.make_stable = true;
                     act.stable_to = pcs.max_ver > target_ver ? pcs.max_target : pcs.max_ver;
+                    stabilize_target = stabilize_target || act.stable_to == target_ver;
                 }
+            }
+        }
+        if (stabilize_target)
+        {
+            // The flush stabilizes the target version one OSD at a time. Put the OSDs holding
+            // it into the history, so that a peering without some of them doesn't roll it back
+            std::vector<osd_num_t> holders;
+            for (int i = ver_start; i < ver_end; i++)
+            {
+                holders.push_back(list[i].osd_num);
+            }
+            std::sort(holders.begin(), holders.end());
+            holders.erase(std::unique(holders.begin(), holders.end()), holders.end());
+            auto it = std::lower_bound(pg->target_history.begin(), pg->target_history.end(), holders);
+            if (it == pg->target_history.end() || *it != holders)
+            {
+                pg->target_history.insert(it, holders);
             }
         }
     }

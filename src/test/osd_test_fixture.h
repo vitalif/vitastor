@@ -132,7 +132,7 @@ struct osd_test_fixture_t
         });
     }
 
-    void configure_ec_pool(int data_chunks, int parity_chunks, uint64_t primary_osd = 2)
+    void configure_ec_pool(int data_chunks, int parity_chunks, uint64_t primary_osd = 2, int pg_minsize = 0)
     {
         auto pool_id_s = std::to_string(1);
         st_cli->set("/vitastor/config/pools", json11::Json::object {
@@ -140,7 +140,7 @@ struct osd_test_fixture_t
                 { "name", "pool_1" },
                 { "scheme", "ec" },
                 { "pg_size", data_chunks+parity_chunks },
-                { "pg_minsize", data_chunks },
+                { "pg_minsize", pg_minsize ? pg_minsize : data_chunks },
                 { "parity_chunks", parity_chunks },
                 { "pg_count", 1 },
                 { "failure_domain", "osd" },

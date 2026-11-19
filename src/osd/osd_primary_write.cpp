@@ -545,6 +545,19 @@ void osd_t::on_change_pg_history_hook(pool_id_t pool_id, pg_num_t pg_num)
                 }
             }
         }
+        pg_it = pgs.find({ .pool_id = pool_id, .pg_num = pg_num });
+        if (pg_it != pgs.end() && pg_it->second.flush_batch && !pg_it->second.flush_batch->flush_ops)
+        {
+            // A flush batch waits for the epoch too, and holds a repeer or a stop like a write
+            if (pg_it->second.state & PG_ACTIVE)
+                submit_flush_batch(pg_it->second);
+            else
+            {
+                delete pg_it->second.flush_batch;
+                pg_it->second.flush_batch = NULL;
+                continue_pg(pg_it->second);
+            }
+        }
     }
 }
 

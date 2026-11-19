@@ -354,7 +354,14 @@ bool osd_t::continue_pg_peering(pg_t & pg)
     }
     if (pg.peering_state->lists_done)
     {
+        auto history_size = pg.target_history.size();
         pg.calc_object_states(log_level);
+        if (pg.target_history.size() != history_size)
+        {
+            // Reported with the epoch before the first write or flush. Like there: otherwise
+            // the PG reconciling loop sees the old history and stops the PG
+            st_cli->pool_config[pg.pool_id].pg_config[pg.pg_num].target_history = pg.target_history;
+        }
         report_pg_state(pg);
         schedule_scrub(pg);
         inconsistent_objects += pg.inconsistent_objects.size();
