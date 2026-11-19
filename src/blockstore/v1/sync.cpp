@@ -224,6 +224,11 @@ void blockstore_impl_t::ack_sync(blockstore_op_t *op)
             {
                 stable_ver = dirty_it->first.version;
             }
+            if (IS_BIG_WRITE(dirty_it->second.state))
+            {
+                // Small writes after the next big write wait for that one
+                is_big = false;
+            }
             dirty_it++;
         }
         if (stable_ver != 0)
