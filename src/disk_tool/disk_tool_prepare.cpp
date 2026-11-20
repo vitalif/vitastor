@@ -742,6 +742,17 @@ int disk_tool_t::prepare(std::vector<std::string> devices)
                 fprintf(stderr, "No fast devices found\n");
                 return 1;
             }
+            for (auto & ssd: ssds)
+            {
+                for (auto & dev: devinfo)
+                {
+                    if (dev.path == ssd.path)
+                    {
+                        fprintf(stderr, "%s is specified both in the device list and in --fast-devices\n", dev.path.c_str());
+                        return 1;
+                    }
+                }
+            }
             if (options["journal_size"] == "")
             {
                 auto auto_journal_size = DEFAULT_HYBRID_SSD_JOURNAL;

@@ -12,6 +12,10 @@ dd if=/dev/zero of=./testdata/bin/test_meta.bin bs=1 count=1 seek=$((1024*1024*1
 LOOP2=$(sudo losetup --show -f ./testdata/bin/test_meta.bin)
 trap "kill -9 $(jobs -p) || true; sudo losetup -d $LOOP1 $LOOP2"' || true' EXIT
 
+# prepare should refuse a disk given both in the device list and in --fast-devices
+sudo -E build/src/disk_tool/vitastor-disk-test prepare --dry-run --hybrid --fast-devices $LOOP1 $LOOP1 2>&1 |
+    grep 'both in the device list and in --fast-devices'
+
 # also test prepare --hybrid :)
 # non-vitastor random type UUID to prevent udev activation
 mount | grep '/dev type devtmpfs' || sudo mount udev /dev/ -t devtmpfs
