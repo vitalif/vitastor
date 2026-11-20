@@ -76,6 +76,24 @@ $VITASTOR_CLI dd iimg=testimg of=./testdata/testfile1 iodepth=4 bs=1M count=8 of
 [[ $rc = 22 ]] || format_error "dd conv=trunc oflag=append returned $rc instead of EINVAL"
 cmp ./testdata/over ./testdata/testfile1 || format_error "dd conv=trunc oflag=append changed the output file"
 rm ./testdata/testfile1
+# conv=noerror gives zeros for an unreadable block, also on in-order output; reading lo/speed fails with EINVAL
+if [[ -r /sys/class/net/lo/speed ]] && ! cat /sys/class/net/lo/speed >/dev/null 2>&1; then
+    cp ./testdata/over ./testdata/testfile1
+    $VITASTOR_CLI dd if=/sys/class/net/lo/speed of=./testdata/testfile1 bs=4k conv=noerror oflag=append
+    (cat ./testdata/over; head -c 4k /dev/zero) | cmp - ./testdata/testfile1 || format_error "dd conv=noerror did not replace an unreadable block with zeros"
+    rm ./testdata/testfile1
+else
+    echo "SKIP: dd conv=noerror with an unreadable block - /sys/class/net/lo/speed is missing or readable here"
+fi
+# a stream has no block to skip: its read error ends the copy, also with conv=noerror; reading an unattached tun fails with EBADFD
+if [[ -c /dev/net/tun && -r /dev/net/tun ]]; then
+    rc=0
+    timeout 60 $VITASTOR_CLI dd if=/dev/net/tun bs=4k count=2 conv=noerror > ./testdata/testfile1 || rc=$?
+    [[ $rc != 0 && $rc != 124 && ! -s ./testdata/testfile1 ]] || format_error "dd conv=noerror from a failing stream returned $rc and wrote $(stat -c %s ./testdata/testfile1) bytes"
+    rm ./testdata/testfile1
+else
+    echo "SKIP: dd conv=noerror with a failing stream - /dev/net/tun is missing or not readable here"
+fi
 
 # pipe in without count - copy to the end of input
 $VITASTOR_CLI dd iimg=testimg iodepth=4 | $VITASTOR_CLI dd of=./testdata/testfile1 iodepth=4
