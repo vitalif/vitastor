@@ -337,6 +337,16 @@ func (ns *NodeServer) checkUblkState(deviceNum string)
     }
     if (!exists)
     {
+        // The device itself is gone (unmapped by hand, or removed after its server died): there is
+        // nothing to recover, and retrying on every check forever only fills the log.
+        _, statErr := os.Stat("/dev/ublkb"+deviceNum)
+        if (os.IsNotExist(statErr))
+        {
+            klog.Errorf("UBLK device /dev/ublkb%v of volume %v no longer exists: dropping its state", deviceNum, state.Image)
+            os.Remove(stateFile)
+            os.Remove(pidFile)
+            return
+        }
         // Restart daemon
         klog.Warningf("recovering UBLK device /dev/ublkb%v for volume %v", deviceNum, state.Image)
         _, err = mapUblk(ns.stateDir, state.Image, state.ConfigPath, state.Readonly, "/dev/ublkb"+deviceNum)
