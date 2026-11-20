@@ -239,10 +239,19 @@ int disk_tool_t::prepare_one(std::map<std::string, std::string> options, int is_
     {
         osd_num_str = options["osd_num"];
     }
-    else if (shell_exec({ "vitastor-cli", "alloc-osd" }, "", &osd_num_str, NULL) != 0)
+    else
     {
-        dsk.close_all();
-        return 1;
+        std::vector<std::string> cmd = { "vitastor-cli", "alloc-osd" };
+        if (options.find("config_path") != options.end())
+        {
+            cmd.push_back("--config_path");
+            cmd.push_back(options["config_path"]);
+        }
+        if (shell_exec(cmd, "", &osd_num_str, NULL) != 0)
+        {
+            dsk.close_all();
+            return 1;
+        }
     }
     osd_num_t osd_num = stoull_full(trim(osd_num_str), 10);
     if (!osd_num)
@@ -255,6 +264,11 @@ int disk_tool_t::prepare_one(std::map<std::string, std::string> options, int is_
     if (options.find("weight") != options.end() || options.find("tags") != options.end())
     {
         std::vector<std::string> cmd = { "vitastor-cli", "modify-osd", std::to_string(osd_num) };
+        if (options.find("config_path") != options.end())
+        {
+            cmd.push_back("--config_path");
+            cmd.push_back(options["config_path"]);
+        }
         if (options.find("weight") != options.end())
         {
             cmd.push_back("--reweight");

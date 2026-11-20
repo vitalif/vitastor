@@ -324,6 +324,11 @@ int disk_tool_t::exec_osd(std::string device)
         argstr.push_back("--"+kv.first);
         argstr.push_back(kv.second.is_string() ? kv.second.string_value() : kv.second.dump());
     }
+    if (options.find("config_path") != options.end())
+    {
+        argstr.push_back("--config_path");
+        argstr.push_back(options["config_path"]);
+    }
     char *argv[argstr.size()+1];
     for (int i = 0; i < argstr.size(); i++)
     {
@@ -453,6 +458,11 @@ int disk_tool_t::purge_devices(const std::vector<std::string> & devices)
         return 0;
     }
     std::vector<std::string> rm_osd_cli = { "vitastor-cli", "rm-osd", "--allow-up" };
+    if (options.find("config_path") != options.end())
+    {
+        rm_osd_cli.push_back("--config_path");
+        rm_osd_cli.push_back(options["config_path"]);
+    }
     for (auto osd_num: osd_numbers)
     {
         rm_osd_cli.push_back(std::to_string(osd_num));
