@@ -1071,6 +1071,12 @@ static void test_list_limit()
     test.exec_op(&op);
     assert(op.retval == op.len);
 
+    printf("writing 1:384K 4K+4K unstable\n");
+    op.oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 384*1024 };
+    op.version = 1;
+    test.exec_op(&op);
+    assert(op.retval == op.len);
+
     op.opcode = BS_OP_LIST;
     free(op.buf);
     op.buf = NULL;
@@ -1087,6 +1093,17 @@ static void test_list_limit()
     obj_ver_id *lst = (obj_ver_id*)op.buf;
     assert((lst[0] == (obj_ver_id){ .oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 }, .version = 1 }));
     assert((lst[1] == (obj_ver_id){ .oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 }, .version = 2 }));
+    free(op.buf);
+
+    // A page filled exactly to the limit leaves 1:384K to the next page too
+    op.buf = NULL;
+    op.max_oid = { .inode = INODE_WITH_POOL(1, 1000), .stripe = 0 };
+    op.list_stable_limit = 3;
+    test.exec_op(&op);
+    assert(op.retval == 4);
+    assert(op.version == 3);
+    lst = (obj_ver_id*)op.buf;
+    assert((lst[3] == (obj_ver_id){ .oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 }, .version = 2 }));
 
     free(op.buf);
 }

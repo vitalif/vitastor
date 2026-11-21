@@ -374,9 +374,17 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
         // Ordered result is expected - used by scrub
         // We use an unordered map
         std::sort(result, result + stable_count);
-        if (stable_count > op->list_stable_limit)
+        if (stable_count >= op->list_stable_limit)
         {
-            memmove(result + op->list_stable_limit, result + stable_count, unstable_count*sizeof(obj_ver_id));
+            // Return unstable versions only up to the last stable object, the caller continues after it
+            object_id last_oid = result[op->list_stable_limit-1].oid;
+            size_t kept = 0;
+            for (size_t i = 0; i < unstable_count; i++)
+            {
+                if (!(last_oid < result[stable_count+i].oid))
+                    result[op->list_stable_limit + kept++] = result[stable_count+i];
+            }
+            unstable_count = kept;
             stable_count = op->list_stable_limit;
         }
     }
