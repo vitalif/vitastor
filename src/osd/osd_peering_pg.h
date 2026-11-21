@@ -100,6 +100,8 @@ struct pg_t
     std::vector<osd_num_t> all_peers;
     // next scrub time
     uint64_t next_scrub = 0;
+    // recovery is paused after errors until recovery_retry_us (CLOCK_MONOTONIC)
+    uint64_t recovery_retry_us = 0, recovery_backoff_us = 0;
     bool history_changed = false;
     // peer list from the last peering event
     std::vector<osd_num_t> cur_peers;

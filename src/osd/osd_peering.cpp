@@ -151,6 +151,7 @@ void osd_t::reset_pg(pg_t & pg)
     pg.degraded_objects.clear();
     pg.flush_actions.clear();
     pg.ver_override.clear();
+    pg.recovery_retry_us = pg.recovery_backoff_us = 0;
     if (pg.flush_batch)
     {
         delete pg.flush_batch;

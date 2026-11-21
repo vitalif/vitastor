@@ -249,12 +249,20 @@ bool osd_t::submit_flush_op(pool_id_t pool_id, pg_num_t pg_num, pg_flush_batch_t
     return true;
 }
 
+static uint64_t monotonic_us()
+{
+    timespec tv;
+    clock_gettime(CLOCK_MONOTONIC, &tv);
+    return tv.tv_sec*1000000 + tv.tv_nsec/1000;
+}
+
 bool osd_t::pick_next_recovery(osd_recovery_op_t &op)
 {
     if (!pgs.size())
     {
         return false;
     }
+    uint64_t now_us = monotonic_us();
     // Restart scanning from the same degraded/misplaced status as the last time
     for (int tried_degraded = 0; tried_degraded < 2; tried_degraded++)
     {
@@ -268,7 +276,7 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op)
             for (auto pg_it = pgs.lower_bound(recovery_last_pg); pg_it != pgs.end(); pg_it++)
             {
                 auto & src = recovery_last_degraded ? pg_it->second.degraded_objects : pg_it->second.misplaced_objects;
-                if ((pg_it->second.state & mask) == check && src.size() > 0)
+                if ((pg_it->second.state & mask) == check && src.size() > 0 && pg_it->second.recovery_retry_us <= now_us)
                 {
                     auto pool_it = st_cli->pool_config.find(pg_it->first.pool_id);
                     if (pool_it != st_cli->pool_config.end() && pool_it->second.backfillfull)
@@ -332,19 +340,42 @@ void osd_t::submit_recovery_op(osd_recovery_op_t *op)
     {
         ringloop->set_immediate([this, op]()
         {
+            auto pg_it = pgs.find((pool_pg_num_t){ .pool_id = INODE_POOL(op->oid.inode), .pg_num = map_to_pg(op->oid) });
+            uint64_t now_us = monotonic_us();
             if (op->osd_op->reply.hdr.retval < 0)
             {
                 // Error recovering object
                 // EPIPE is totally harmless (peer is gone), others like EIO/EDOM may be not
+                // and usually repeat (ENOSPC too), so pause the PG's recovery instead of spinning
+                uint64_t retry_ms = 0;
+                if (op->osd_op->reply.hdr.retval != -EPIPE && pg_it != pgs.end())
+                {
+                    auto & pg = pg_it->second;
+                    if (pg.recovery_retry_us <= now_us)
+                    {
+                        pg.recovery_backoff_us = pg.recovery_backoff_us
+                            ? std::min(pg.recovery_backoff_us*2, (uint64_t)RECOVERY_RETRY_MAX_US) : RECOVERY_RETRY_MIN_US;
+                        pg.recovery_retry_us = now_us + pg.recovery_backoff_us;
+                    }
+                    retry_ms = (pg.recovery_retry_us - now_us) / 1000;
+                }
                 printf(
-                    "[PG %u/%u] Recovery operation failed with object %jx:%jx: error %jd\n",
+                    "[PG %u/%u] Recovery operation failed with object %jx:%jx: error %jd, retrying in %ju ms\n",
                     INODE_POOL(op->oid.inode), map_to_pg(op->oid),
-                    op->oid.inode, op->oid.stripe, op->osd_op->reply.hdr.retval
+                    op->oid.inode, op->oid.stripe, op->osd_op->reply.hdr.retval, retry_ms
                 );
             }
-            else if (log_level > 2)
+            else
             {
-                printf("Recovery operation done for %jx:%jx\n", op->oid.inode, op->oid.stripe);
+                // An operation started before the pause doesn't end it
+                if (pg_it != pgs.end() && pg_it->second.recovery_retry_us <= now_us)
+                {
+                    pg_it->second.recovery_backoff_us = 0;
+                }
+                if (log_level > 2)
+                {
+                    printf("Recovery operation done for %jx:%jx\n", op->oid.inode, op->oid.stripe);
+                }
             }
             finish_recovery_op(op);
         });
@@ -486,7 +517,37 @@ bool osd_t::continue_recovery()
             submit_recovery_op(&recovery_ops[op.oid]);
         }
         else
+        {
+            schedule_recovery_retry();
             return false;
+        }
     }
     return true;
+}
+
+// Wake recovery up when the nearest paused PG may be retried
+void osd_t::schedule_recovery_retry()
+{
+    uint64_t now_us = monotonic_us(), retry_us = 0;
+    for (auto & pgp: pgs)
+    {
+        if (pgp.second.recovery_retry_us > now_us && (!retry_us || retry_us > pgp.second.recovery_retry_us))
+        {
+            retry_us = pgp.second.recovery_retry_us;
+        }
+    }
+    if (recovery_retry_timer_id >= 0)
+    {
+        tfd->clear_timer(recovery_retry_timer_id);
+        recovery_retry_timer_id = -1;
+    }
+    if (retry_us)
+    {
+        recovery_retry_timer_id = tfd->set_timer_us(retry_us - now_us, false, [this](int timer_id)
+        {
+            recovery_retry_timer_id = -1;
+            peering_state = peering_state | OSD_RECOVERING;
+            ringloop->wakeup();
+        });
+    }
 }

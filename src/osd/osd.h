@@ -38,6 +38,9 @@
 #define DEFAULT_RECOVERY_QUEUE 1
 #define DEFAULT_RECOVERY_PG_SWITCH 128
 #define DEFAULT_RECOVERY_BATCH 16
+// A PG's recovery pauses after an error, the pause doubles up to the maximum
+#define RECOVERY_RETRY_MIN_US 1000000
+#define RECOVERY_RETRY_MAX_US 60000000
 
 //#define OSD_STUB
 
@@ -206,6 +209,7 @@ class osd_t
     pool_pg_num_t recovery_last_pg;
     object_id recovery_last_oid;
     int recovery_pg_done = 0, recovery_done = 0;
+    int recovery_retry_timer_id = -1;
     osd_op_t *autosync_op = NULL;
     int autosync_copies_to_delete = 0;
     int autosync_timer_id = -1;
@@ -336,6 +340,7 @@ class osd_t
     void submit_recovery_op(osd_recovery_op_t *op);
     void finish_recovery_op(osd_recovery_op_t *op);
     bool continue_recovery();
+    void schedule_recovery_retry();
     pg_osd_set_state_t* change_osd_set(pg_osd_set_state_t *st, pg_t *pg);
 
     // scrub

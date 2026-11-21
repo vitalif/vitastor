@@ -107,6 +107,11 @@ osd_t::~osd_t()
         tfd->clear_timer(autosync_timer_id);
         autosync_timer_id = -1;
     }
+    if (recovery_retry_timer_id >= 0)
+    {
+        tfd->clear_timer(recovery_retry_timer_id);
+        recovery_retry_timer_id = -1;
+    }
     ringloop->unregister_consumer(&consumer);
     ringloop->unregister_consumer(&init_consumer);
     // Tear down clients first: destroying a client cancels its operations and the
