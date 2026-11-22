@@ -242,8 +242,27 @@ static void test_keepalive_after_stall()
     delete tfd;
 }
 
+// An invalid network mask must be reported as a fatal error, not thrown out of parse_config()
+static void test_invalid_osd_network()
+{
+    printf("test_invalid_osd_network\n");
+    for (auto key: { "osd_network", "osd_cluster_network" })
+    {
+        osd_messenger_t *msgr = new osd_messenger_t();
+        int errcode = 0;
+        std::string error;
+        msgr->on_fatal_error_hook = [&](int code, const std::string & err) { errcode = code; error = err; };
+        msgr->parse_config(json11::Json::object { { key, "10.0.0.0/33" } }, true);
+        printf("  %s: %s\n", key, error.c_str());
+        assert(errcode == EINVAL);
+        assert(error.find("Invalid IP address mask") != std::string::npos);
+        delete msgr;
+    }
+}
+
 int main(int narg, char *args[])
 {
+    test_invalid_osd_network();
     test_keepalive_catch_up();
     test_keepalive_after_stall();
     ring_loop_t *ringloop;

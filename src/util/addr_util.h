@@ -17,7 +17,7 @@ struct addr_mask_t
 
 bool string_to_addr(std::string str, bool parse_port, int default_port, struct sockaddr_storage *addr);
 std::string addr_to_string(const sockaddr_storage &addr);
-addr_mask_t cidr_parse(std::string mask);
+bool cidr_parse(std::string mask, addr_mask_t *result);
 bool cidr_match(const in_addr &address, const in_addr &network, uint8_t bits);
 bool cidr6_match(const in6_addr &address, const in6_addr &network, uint8_t bits);
 bool cidr_sockaddr_match(const sockaddr_storage &addr, const addr_mask_t &mask);

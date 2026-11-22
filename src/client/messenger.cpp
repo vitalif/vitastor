@@ -364,11 +364,22 @@ void osd_messenger_t::parse_config(const json11::Json & config, bool init)
                 if (this->osd_networks[i] == net)
                     this->osd_networks.erase(this->osd_networks.begin()+i, this->osd_networks.begin()+i+1);
     this->osd_network_masks.clear();
-    for (auto & netstr: this->osd_networks)
-        this->osd_network_masks.push_back(cidr_parse(netstr));
     this->osd_cluster_network_masks.clear();
+    addr_mask_t mask;
+    for (auto & netstr: this->osd_networks)
+    {
+        if (cidr_parse(netstr, &mask))
+            this->osd_network_masks.push_back(mask);
+        else
+            fatal_error(EINVAL, "Invalid IP address mask: "+netstr);
+    }
     for (auto & netstr: this->osd_cluster_networks)
-        this->osd_cluster_network_masks.push_back(cidr_parse(netstr));
+    {
+        if (cidr_parse(netstr, &mask))
+            this->osd_cluster_network_masks.push_back(mask);
+        else
+            fatal_error(EINVAL, "Invalid IP address mask: "+netstr);
+    }
     this->all_osd_networks.clear();
     this->all_osd_networks.insert(this->all_osd_networks.end(), this->osd_networks.begin(), this->osd_networks.end());
     this->all_osd_networks.insert(this->all_osd_networks.end(), this->osd_cluster_networks.begin(), this->osd_cluster_networks.end());
