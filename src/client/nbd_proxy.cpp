@@ -742,9 +742,11 @@ help:
         {
             if (epoll_events & EPOLLRDHUP)
             {
-                close(peer_fd);
                 nbd_fd = -1;
                 stop = true;
+                // Destroys this handler, so `this` can't be used after it
+                epmgr->tfd->set_fd_handler(peer_fd, false, NULL);
+                close(peer_fd);
             }
             else
             {
@@ -1229,6 +1231,7 @@ protected:
             if (be32toh(cur_req.magic) == NBD_REQUEST_MAGIC && req_type == NBD_CMD_DISC)
             {
                 // Disconnect
+                epmgr->tfd->set_fd_handler(nbd_fd, false, NULL);
                 close(nbd_fd);
                 nbd_fd = -1;
                 stop = true;
