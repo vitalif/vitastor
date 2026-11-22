@@ -19,6 +19,13 @@ sudo -E build/src/disk_tool/vitastor-disk-test prepare --dry-run --hybrid --fast
 # also test prepare --hybrid :)
 # non-vitastor random type UUID to prevent udev activation
 mount | grep '/dev type devtmpfs' || sudo mount udev /dev/ -t devtmpfs
+# prepare should resolve symlinks (like /dev/disk/by-id/*), take each disk only once
+# and complain about a path which doesn't resolve
+ln -s $LOOP1 ./testdata/bin/test_osd1_link1
+ln -s $LOOP1 ./testdata/bin/test_osd1_link2
+sudo -E build/src/disk_tool/vitastor-disk-test prepare --dry-run --json ./testdata/bin/test_osd1_link1 ./testdata/bin/test_osd1_link2 \
+    ./testdata/bin/test_osd1_nolink 2>./testdata/prepare_err.txt | jq -e '[ .devices[].device_path ] == [ "'$LOOP1'" ]'
+grep 'test_osd1_nolink does not start with /dev/, ignoring' ./testdata/prepare_err.txt
 sudo -E build/src/disk_tool/vitastor-disk-test prepare $OFFSET_ARGS --no_init 1 --meta_reserve 1x,1M \
     --block_size 131072 --osd_num 987654 --part_type_uuid 0df42ae0-3695-4395-a957-7d5ff3645c56 \
     --hybrid --fast-devices $LOOP2 $LOOP1

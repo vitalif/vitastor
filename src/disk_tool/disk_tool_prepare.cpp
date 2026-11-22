@@ -361,13 +361,16 @@ std::vector<vitastor_dev_info_t> disk_tool_t::collect_devices(const std::vector<
 {
     std::vector<vitastor_dev_info_t> devinfo;
     std::set<std::string> seen;
-    for (auto & dev: devices)
+    for (auto & orig_dev: devices)
     {
+        // Resolve symlinks like /dev/disk/by-id/*, /sys/block/ only has real device names
+        std::string dev = realpath_str(orig_dev);
         if (seen.find(dev) != seen.end())
         {
-            fprintf(stderr, "%s is specified multiple times, ignoring\n", dev.c_str());
+            fprintf(stderr, "%s is specified multiple times, ignoring\n", orig_dev.c_str());
             continue;
         }
+        seen.insert(dev);
         // Check if the device is a whole disk
         if (dev.substr(0, 5) != "/dev/")
         {
