@@ -256,6 +256,7 @@ int osd_t::submit_bitmap_subops(osd_op_t *cur_op, pg_t *pg)
         delete bitmap_requests;
         return -1;
     }
+    free_op_subops(op_data);
     op_data->n_subops = 0;
     for (int i = 0; i < bitmap_requests->size(); i++)
     {
@@ -501,6 +502,7 @@ int osd_t::submit_chained_read_requests(pg_t *pg, osd_op_t *cur_op)
     }
     // Submit all reads
     op_data->flags |= OP_DATA_SKIP_VER_CHECK;
+    free_op_subops(op_data);
     op_data->done = op_data->errors = 0;
     op_data->n_subops = n_subops;
     if (!n_subops)

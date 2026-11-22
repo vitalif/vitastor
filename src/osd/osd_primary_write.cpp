@@ -176,6 +176,7 @@ retry_1:
         }
         assert(chosen >= 0);
         op_data->fact_ver = 0;
+        free_op_subops(op_data);
         op_data->done = op_data->errors = op_data->drops = op_data->errcode = 0;
         op_data->n_subops = 1;
         op_data->subops = new osd_op_t[1];
@@ -312,11 +313,6 @@ resume_4:
 resume_5:
     if (!(pg.state & PG_ACTIVE))
     {
-        if (op_data->subops)
-        {
-            delete[] op_data->subops;
-            op_data->subops = NULL;
-        }
         pg.ver_override.erase(op_data->oid);
         deref_object_state(pg, &op_data->object_state, true);
         pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
@@ -333,11 +329,6 @@ resume_5:
         {
             if (pg.scheme != POOL_SCHEME_REPLICATED)
             {
-                if (op_data->subops)
-                {
-                    delete[] op_data->subops;
-                    op_data->subops = NULL;
-                }
                 submit_primary_rollback_subops(cur_op, pg.cur_set.data());
 resume_11:
                 if (op_data->n_subops > 0)
@@ -358,11 +349,6 @@ resume_12:
                 pg.ver_override.erase(op_data->oid);
                 op_data->object_state = mark_partial_write(pg, cur_op);
             }
-        }
-        if (op_data->subops)
-        {
-            delete[] op_data->subops;
-            op_data->subops = NULL;
         }
         pg.ver_override.erase(op_data->oid);
         deref_object_state(pg, &op_data->object_state, true);
@@ -489,11 +475,6 @@ resume_8:
 resume_9:
             if (op_data->errors > 0)
             {
-                if (op_data->subops)
-                {
-                    delete[] op_data->subops;
-                    op_data->subops = NULL;
-                }
                 cur_op->reply.hdr.retval = op_data->errcode;
                 goto continue_others;
             }

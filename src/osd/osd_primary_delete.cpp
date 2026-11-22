@@ -268,12 +268,6 @@ resume_5:
                     }
                 }
             }
-            // Now we can free subops after using it in register_tombstone
-            if (op_data->subops)
-            {
-                delete[] op_data->subops;
-                op_data->subops = NULL;
-            }
             deref_object_state(pg, &op_data->object_state, true);
             cur_op->reply.hdr.retval = op_data->errcode;
             goto continue_others;
@@ -949,6 +943,7 @@ void osd_t::submit_primary_del_subops(osd_op_t *cur_op, osd_num_t *cur_set, uint
 void osd_t::submit_primary_del_batch(osd_op_t *cur_op, obj_ver_osd_t *chunks_to_delete, int chunks_to_delete_count, bool as_tombstone)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    free_op_subops(op_data);
     op_data->n_subops = chunks_to_delete_count;
     op_data->done = op_data->errors = op_data->errcode = 0;
     if (op_data->n_subops <= 0)

@@ -377,6 +377,7 @@ void osd_t::schedule_scrub(pg_t & pg)
 void osd_t::submit_scrub_subops(osd_op_t *cur_op)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    free_op_subops(op_data);
     assert(!op_data->stripe_count);
     cur_op->req.rw.len = bs_block_size * op_data->pg->pg_data_size;
     // Determine version
@@ -715,6 +716,7 @@ bool osd_t::submit_scrub_version_subops(osd_op_t *cur_op)
         else
             remote++;
     }
+    free_op_subops(op_data);
     op_data->done = op_data->errors = op_data->errcode = 0;
     op_data->n_subops = remote;
     op_data->st = 3;

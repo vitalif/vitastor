@@ -80,4 +80,13 @@ struct osd_primary_op_data_t
     };
 };
 
+static inline void free_op_subops(osd_primary_op_data_t *op_data)
+{
+    if (op_data->subops)
+    {
+        delete[] op_data->subops;
+        op_data->subops = NULL;
+    }
+}
+
 bool contains_osd(osd_num_t *osd_set, uint64_t size, osd_num_t osd_num);

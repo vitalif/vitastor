@@ -80,7 +80,9 @@ void osd_t::finish_op(osd_op_t *cur_op, int retval)
             auto & pg = *cur_op->op_data->pg;
             rm_inflight(pg);
         }
-        assert(!cur_op->op_data->subops);
+        // The machine may leave the finished subop array behind - it's the last
+        // chance, the op_data blob goes away right here
+        free_op_subops(cur_op->op_data);
         free(cur_op->op_data);
         cur_op->op_data = NULL;
     }
@@ -109,6 +111,7 @@ void osd_t::submit_primary_subops(int submit_type, uint64_t op_version, const os
 {
     bool wr = submit_type == SUBMIT_WRITE;
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    free_op_subops(op_data);
     osd_rmw_stripe_t *stripes = op_data->stripes;
     bool rep = !op_data->pg || op_data->pg->scheme == POOL_SCHEME_REPLICATED;
     // Allocate subops
@@ -130,7 +133,6 @@ void osd_t::submit_primary_subops(int submit_type, uint64_t op_version, const os
     if (!n_subops)
     {
         op_data->errcode = -EIO;
-        op_data->subops = NULL;
         op_data->errors = 1;
         return;
     }
@@ -540,14 +542,8 @@ void osd_t::handle_primary_subop(osd_op_t *subop, osd_op_t *cur_op)
     }
     if ((op_data->errors + op_data->done) >= op_data->n_subops)
     {
-        // Write, delete and tombstone keep the subop array alive here
-        if ((!op_data->errors || !op_data->done ||
-            opcode != OSD_OP_SEC_WRITE && opcode != OSD_OP_SEC_WRITE_STABLE &&
-            opcode != OSD_OP_SEC_DELETE && opcode != OSD_OP_SEC_TOMBSTONE))
-        {
-            delete[] op_data->subops;
-            op_data->subops = NULL;
-        }
+        // The subop array belongs to the calling machine - it frees it on the
+        // next submit or at finish_op
         op_data->st++;
         if (cur_op->req.hdr.opcode == OSD_OP_READ)
         {
@@ -591,6 +587,7 @@ bool contains_osd(osd_num_t *osd_set, uint64_t size, osd_num_t osd_num)
 void osd_t::submit_primary_sync_subops(osd_op_t *cur_op)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    free_op_subops(op_data);
     int n_osds = op_data->dirty_osd_count;
     op_data->done = op_data->errors = op_data->errcode = 0;
     op_data->n_subops = n_osds;
@@ -643,14 +640,14 @@ void osd_t::submit_primary_sync_subops(osd_op_t *cur_op)
     op_data->n_subops = subop_idx;
     if (subop_idx <= 0)
     {
-        delete[] op_data->subops;
-        op_data->subops = NULL;
+        free_op_subops(op_data);
     }
 }
 
 void osd_t::submit_primary_stab_subops(osd_op_t *cur_op)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    free_op_subops(op_data);
     int n_osds = op_data->unstable_write_osds->size();
     op_data->done = op_data->errors = op_data->errcode = 0;
     op_data->n_subops = n_osds;
@@ -705,6 +702,7 @@ void osd_t::submit_primary_stab_subops(osd_op_t *cur_op)
 void osd_t::submit_primary_rollback_subops(osd_op_t *cur_op, const osd_num_t* osd_set)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
+    free_op_subops(op_data);
     osd_rmw_stripe_t *stripes = op_data->stripes;
     assert(op_data->pg->scheme != POOL_SCHEME_REPLICATED);
     // Allocate subops
