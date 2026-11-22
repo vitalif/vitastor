@@ -234,6 +234,12 @@ resume_5:
                     if (op_data->object_state)
                         for (auto & loc : op_data->object_state->osd_set)
                             known_locs.push_back(loc);
+                    else if (op_data->orig_ver == 0)
+                    {
+                        // A tombstone appeared for a previously absent object -
+                        // it becomes a counted tombstone head like in the full path
+                        pg.total_count++;
+                    }
                     remove_object_from_state(op_data->oid, &op_data->object_state, pg);
                     register_tombstone(op_data, pg, false, &known_locs);
                 }
@@ -291,10 +297,15 @@ resume_5:
         {
             this->dirty_osds.insert(chunk.osd_num);
         }
-        // Adjust PG stats after "instant stabilize", because we need object_state above
+        // Adjust PG stats after "instant stabilize", because we need object_state above.
+        // total_count includes tombstones, phantom delete is a tombstone for an absent object.
+        bool phantom = pg.enable_tombstones && !op_data->object_state && op_data->orig_ver == 0;
         if (!op_data->object_state)
         {
-            pg.clean_count--;
+            if (!phantom)
+            {
+                pg.clean_count--;
+            }
         }
         else
         {
@@ -316,7 +327,15 @@ resume_5:
                 autosync();
             }
         }
-        pg.total_count--;
+        if (!pg.enable_tombstones)
+        {
+            // Legacy delete: the object ceases to exist
+            pg.total_count--;
+        }
+        else if (phantom)
+        {
+            pg.total_count++;
+        }
         if (pg.enable_tombstones)
         {
             // Register the object as a tombstone
@@ -703,6 +722,8 @@ finish:
             auto sit2 = pg.tomb_objects.find(oid);
             assert(sit2 != pg.tomb_objects.end() && sit2->second == op->state);
             remove_object_from_state(oid, &op->state, pg, true);
+            // The object stops existing also as a tombstone head - it leaves total_count
+            pg.total_count--;
         }
         if (op->state)
         {

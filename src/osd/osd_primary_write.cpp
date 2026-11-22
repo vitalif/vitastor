@@ -444,8 +444,10 @@ resume_7:
     }
     if (op_data->orig_ver == 0)
     {
-        // Object is created
-        // FIXME check tombstone behaviour here
+        // Object is created. A recreation over a tombstone head is not a creation:
+        // total_count counts tombstone heads, so the recorded deletion already
+        // accounts for the object, and clean_count was bumped by the object_state
+        // branch above
         pg.clean_count++;
         pg.total_count++;
     }

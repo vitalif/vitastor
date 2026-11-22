@@ -23,6 +23,11 @@ public:
     using blockstore_mock_t::blockstore_mock_t;
     std::vector<blockstore_op_t*> queued;
 
+    // Simulate the new (heap) store so pg.enable_tombstones can turn on
+    // when peers also advertise tombstone support
+    bool tombstones = false;
+    bool supports_tombstones() override { return tombstones; }
+
     void enqueue_op(blockstore_op_t *op) override
     {
         queued.push_back(op);
