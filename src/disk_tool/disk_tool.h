@@ -36,6 +36,7 @@ struct resizer_data_moving_t;
 struct vitastor_dev_info_t
 {
     std::string path;
+    std::string orig_path; // as given on the command line, for the "skipped" JSON
     bool is_hdd;
     json11::Json pt; // pt = partition table
     int osd_part_count;
@@ -53,6 +54,8 @@ struct disk_tool_t
     bool dump_with_blocks = false, dump_with_data = false;
     bool dump_as_old = false;
     int log_level = 1;
+    // prepare: disks given but not used, for the JSON output
+    json11::Json::array skipped_devices;
     double meta_reserve_multiple = 2;
     uint64_t meta_reserve_min_size = (uint64_t)1024*1024*1024;
     blockstore_disk_t dsk;

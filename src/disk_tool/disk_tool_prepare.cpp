@@ -375,6 +375,7 @@ std::vector<vitastor_dev_info_t> disk_tool_t::collect_devices(const std::vector<
         if (dev.substr(0, 5) != "/dev/")
         {
             fprintf(stderr, "%s does not start with /dev/, ignoring\n", dev.c_str());
+            skipped_devices.push_back(json11::Json::object{ { "device_path", orig_dev }, { "reason", "not_dev_path" } });
             continue;
         }
         struct stat sys_st;
@@ -386,6 +387,7 @@ std::vector<vitastor_dev_info_t> disk_tool_t::collect_devices(const std::vector<
         else if (!dev_size)
         {
             fprintf(stderr, "%s does not exist, skipping\n", dev.c_str());
+            skipped_devices.push_back(json11::Json::object{ { "device_path", orig_dev }, { "reason", "not_found" } });
             continue;
         }
         if (stat(("/sys/block/"+dev.substr(5)).c_str(), &sys_st) < 0)
@@ -393,6 +395,7 @@ std::vector<vitastor_dev_info_t> disk_tool_t::collect_devices(const std::vector<
             if (errno == ENOENT)
             {
                 fprintf(stderr, "%s is probably a partition (no entry in /sys/block/), ignoring\n", dev.c_str());
+                skipped_devices.push_back(json11::Json::object{ { "device_path", orig_dev }, { "reason", "partition" } });
                 continue;
             }
             fprintf(stderr, "Error checking /sys/block/%s: %s\n", dev.c_str()+5, strerror(errno));
@@ -415,6 +418,7 @@ std::vector<vitastor_dev_info_t> disk_tool_t::collect_devices(const std::vector<
             if (r != 0 || out != "")
             {
                 fprintf(stderr, "%s contains data, skipping:\n  %s\n", dev.c_str(), str_replace(trim(out), "\n", "\n  ").c_str());
+                skipped_devices.push_back(json11::Json::object{ { "device_path", orig_dev }, { "reason", "contains_data" } });
                 continue;
             }
         }
@@ -424,6 +428,7 @@ std::vector<vitastor_dev_info_t> disk_tool_t::collect_devices(const std::vector<
                 osds++;
         devinfo.push_back((vitastor_dev_info_t){
             .path = dev,
+            .orig_path = orig_dev,
             .is_hdd = is_hdd,
             .pt = pt,
             .osd_part_count = osds,
@@ -590,6 +595,7 @@ std::vector<std::string> disk_tool_t::get_new_data_parts(vitastor_dev_info_t & d
         if (osds_exist >= osd_per_disk || (dev.free+osds_size) < dev.size*(100-max_other_percent)/100)
         {
             fprintf(stderr, "%s is already partitioned, skipping\n", dev.path.c_str());
+            skipped_devices.push_back(json11::Json::object{ { "device_path", dev.orig_path }, { "reason", "already_partitioned" } });
             use_parts.clear();
         }
         else
@@ -713,6 +719,11 @@ int disk_tool_t::prepare(std::vector<std::string> devices)
     if (!devinfo.size())
     {
         fprintf(stderr, "No suitable devices found\n");
+        if (json && options.find("dry_run") != options.end())
+            printf("%s\n", json11::Json(json11::Json::object{ { "devices", json11::Json::array() } }).dump().c_str());
+        else if (json)
+            printf("%s\n", json11::Json(json11::Json::object{ { "osds", json11::Json::array() },
+                { "errors", json11::Json::array() }, { "skipped", skipped_devices } }).dump().c_str());
         return 1;
     }
     bool explicit_fast = options.find("fast_devices") != options.end();
@@ -819,6 +830,8 @@ int disk_tool_t::prepare(std::vector<std::string> devices)
             printf("%s\n", json11::Json(json11::Json::object{{ "devices", results }}).dump().c_str());
         return 0;
     }
+    // An OSD that fails doesn't stop the others, but the command fails
+    bool prepare_failed = false;
     for (auto & dev: devinfo)
     {
         // Select new partitions and create an OSD on each of them
@@ -839,6 +852,8 @@ int disk_tool_t::prepare(std::vector<std::string> devices)
             // Treat all disks as SSDs if not in the hybrid mode
             json11::Json::object result;
             int r = prepare_one(options, dev.is_hdd ? 1 : 0, result);
+            if (r != 0)
+                prepare_failed = true;
             if (json)
             {
                 if (!r)
@@ -856,7 +871,7 @@ int disk_tool_t::prepare(std::vector<std::string> devices)
     }
     if (json)
     {
-        printf("%s\n", json11::Json(json11::Json::object{ { "osds", all_results }, { "errors", errors } }).dump().c_str());
+        printf("%s\n", json11::Json(json11::Json::object{ { "osds", all_results }, { "errors", errors }, { "skipped", skipped_devices } }).dump().c_str());
     }
-    return 0;
+    return prepare_failed ? 1 : 0;
 }

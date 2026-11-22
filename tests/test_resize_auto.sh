@@ -12,9 +12,13 @@ dd if=/dev/zero of=./testdata/bin/test_meta.bin bs=1 count=1 seek=$((1024*1024*1
 LOOP2=$(sudo losetup --show -f ./testdata/bin/test_meta.bin)
 trap "kill -9 $(jobs -p) || true; sudo losetup -d $LOOP1 $LOOP2"' || true' EXIT
 
-# prepare should refuse a disk given both in the device list and in --fast-devices
-sudo -E build/src/disk_tool/vitastor-disk-test prepare --dry-run --hybrid --fast-devices $LOOP1 $LOOP1 2>&1 |
-    grep 'both in the device list and in --fast-devices'
+# prepare should refuse a disk given both in the device list and in --fast-devices, also through a symlink
+ln -s $LOOP1 ./testdata/bin/test_osd1_fast
+if sudo -E build/src/disk_tool/vitastor-disk-test prepare --dry-run --hybrid --fast-devices ./testdata/bin/test_osd1_fast $LOOP1 \
+    2>./testdata/prepare_err.txt; then
+    format_error "prepare accepted a disk given both in the device list and in --fast-devices"
+fi
+grep 'both in the device list and in --fast-devices' ./testdata/prepare_err.txt
 
 # also test prepare --hybrid :)
 # non-vitastor random type UUID to prevent udev activation
@@ -146,5 +150,33 @@ fi
 sudo -E build/src/disk_tool/vitastor-disk-test resize --data-size max ${LOOP1}p1
 sudo -E build/src/disk_tool/vitastor-disk dump-meta ${LOOP1}p1 | jq -S '. + {"entries": (.entries | sort_by(.stripe)) }' > ./testdata/2.json
 diff ./testdata/1.json ./testdata/2.json
+
+# prepare should exit with an error when it fails to initialize an OSD
+dd if=/dev/zero of=./testdata/bin/test_bad.bin bs=1 count=1 seek=$((1024*1024*1024-1))
+LOOP3=$(sudo losetup --show -f ./testdata/bin/test_bad.bin)
+trap "kill -9 $(jobs -p) || true; sudo losetup -d $LOOP1 $LOOP2 $LOOP3"' || true' EXIT
+if sudo -E build/src/disk_tool/vitastor-disk-test prepare --no_init 1 --osd_num 987654 \
+    --block_size 4M --data_csum_type crc32c --csum_block_size 4k $LOOP3; then
+    format_error "prepare exited with 0 after failing to initialize an OSD"
+fi
+
+# prepare should exit with 0 when it skips every disk, and list the skipped disks in JSON by the path given
+sudo -E build/src/disk_tool/vitastor-disk-test prepare --json --no_init 1 --osd_num 987655 ./testdata/bin/test_osd1_link1 > ./testdata/prepare.json || \
+    format_error "prepare failed when it had nothing to do"
+[[ "$(jq -c '[(.osds | length), .skipped]' ./testdata/prepare.json)" == '[0,[{"device_path":"./testdata/bin/test_osd1_link1","reason":"already_partitioned"}]]' ]] || \
+    format_error "prepare didn't list the skipped disk by the path given"
+dd if=/dev/zero of=./testdata/bin/test_osd4.bin bs=1 count=1 seek=$((10*1024*1024*1024-1))
+LOOP4=$(sudo losetup --show -f ./testdata/bin/test_osd4.bin)
+trap "kill -9 $(jobs -p) || true; sudo losetup -d $LOOP1 $LOOP2 $LOOP3 $LOOP4"' || true' EXIT
+sudo -E build/src/disk_tool/vitastor-disk-test prepare --json --no_init 1 --osd_num 987655 $LOOP1 $LOOP4 > ./testdata/prepare.json
+[[ "$(jq -c '[(.osds | length), .skipped[0].device_path]' ./testdata/prepare.json)" == '[1,"'$LOOP1'"]' ]] || \
+    format_error "prepare didn't create an OSD on one disk and skip the other"
+if sudo -E build/src/disk_tool/vitastor-disk-test prepare --json /dev/nonexistent > ./testdata/prepare.json; then
+    format_error "prepare exited with 0 without a suitable disk"
+fi
+[[ "$(jq -c .skipped ./testdata/prepare.json)" == '[{"device_path":"/dev/nonexistent","reason":"not_found"}]' ]] || \
+    format_error "prepare didn't list a missing disk"
+[[ "$(sudo -E build/src/disk_tool/vitastor-disk-test prepare --dry-run --json /dev/nonexistent | jq -c .devices)" == '[]' ]] || \
+    format_error "prepare --dry-run printed the wrong JSON without a suitable disk"
 
 format_green OK
