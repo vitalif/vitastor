@@ -354,14 +354,14 @@ class osd_t
     void submit_flush_batch(pg_t & pg);
     void handle_flush_op(bool rollback, pool_id_t pool_id, pg_num_t pg_num, pg_flush_batch_t *fb, osd_num_t peer_osd, int retval);
     bool submit_flush_op(pool_id_t pool_id, pg_num_t pg_num, pg_flush_batch_t *fb, bool rollback, osd_num_t peer_osd, int count, obj_ver_id *data);
-    bool pick_next_recovery(osd_recovery_op_t &op);
+    bool pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us);
     void submit_recovery_op(osd_recovery_op_t *op);
     void finish_recovery_op(osd_recovery_op_t *op);
     void continue_primary_forget(osd_op_t *cur_op);
     void handle_forget_subop(osd_recovery_op_t *op, osd_op_t *sub, bool failed);
     void submit_forget_subop(object_id oid, uint64_t version, osd_num_t osd, osd_recovery_op_t *op);
     bool continue_recovery();
-    void schedule_recovery_retry();
+    void schedule_recovery_retry(uint64_t now_us);
     pg_osd_set_state_t* change_osd_set(pg_osd_set_state_t *st, pg_t *pg);
 
     // scrub

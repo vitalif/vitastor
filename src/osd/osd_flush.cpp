@@ -264,13 +264,12 @@ static uint64_t monotonic_us()
     return tv.tv_sec*1000000 + tv.tv_nsec/1000;
 }
 
-bool osd_t::pick_next_recovery(osd_recovery_op_t &op)
+bool osd_t::pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us)
 {
     if (!pgs.size())
     {
         return false;
     }
-    uint64_t now_us = monotonic_us();
     // Cycle through degraded (recovery), misplaced (rebalance) and tombstone
     // cleanup, restarting the scan from the kind handled last time
     for (int tried = 0; tried < OSD_REC_MAX; tried++)
@@ -563,17 +562,19 @@ void osd_t::tune_recovery()
 // Just trigger write requests for degraded objects. They'll be recovered during writing
 bool osd_t::continue_recovery()
 {
+    // One time for picking and the retry timer, or a pause ending in between is lost
+    uint64_t now_us = monotonic_us();
     while (recovery_ops.size() < recovery_queue_depth)
     {
         osd_recovery_op_t op;
-        if (pick_next_recovery(op))
+        if (pick_next_recovery(op, now_us))
         {
             recovery_ops[op.oid] = op;
             submit_recovery_op(&recovery_ops[op.oid]);
         }
         else
         {
-            schedule_recovery_retry();
+            schedule_recovery_retry(now_us);
             return false;
         }
     }
@@ -581,9 +582,9 @@ bool osd_t::continue_recovery()
 }
 
 // Wake recovery up when the nearest paused PG may be retried
-void osd_t::schedule_recovery_retry()
+void osd_t::schedule_recovery_retry(uint64_t now_us)
 {
-    uint64_t now_us = monotonic_us(), retry_us = 0;
+    uint64_t retry_us = 0;
     for (auto & pgp: pgs)
     {
         if (pgp.second.recovery_retry_us > now_us && (!retry_us || retry_us > pgp.second.recovery_retry_us))
@@ -598,7 +599,8 @@ void osd_t::schedule_recovery_retry()
     }
     if (retry_us)
     {
-        recovery_retry_timer_id = tfd->set_timer_us(retry_us - now_us, false, [this](int timer_id)
+        uint64_t cur_us = monotonic_us();
+        recovery_retry_timer_id = tfd->set_timer_us(retry_us > cur_us ? retry_us - cur_us : 1, false, [this](int timer_id)
         {
             recovery_retry_timer_id = -1;
             peering_state = peering_state | OSD_RECOVERING;
