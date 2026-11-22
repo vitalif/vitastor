@@ -2896,9 +2896,10 @@ void test_repeated_delete_is_noop()
 // pg.clean_count / pg.total_count across tombstone state transitions.
 // total_count counts every object head including tombstone heads (exactly what
 // adoption computes at peering), clean_count counts objects with no recorded
-// unclean state. The delete machine, the forget (phase 2) engine and the write
-// over tombstone path must follow the same accounting, otherwise the PG reports
-// drifted object counts until the next peering recomputes them from lists
+// unclean state. With immediate_commit=all on a clean PG the delete machine
+// completes cleanup inline: the client reply happens only after the tombstone
+// records are erased, so the object leaves total_count in one step. The sweep
+// accounting is covered by test_tombstone_forget_counters
 void test_tombstone_object_counters()
 {
     printf("test_tombstone_object_counters\n");
@@ -2910,8 +2911,6 @@ void test_tombstone_object_counters()
         { "osd_num", 1 },
         { "etcd_address", "127.0.0.1:2379" },
         { "immediate_commit", "all" },
-        // The phase 2 sweep must not run on its own in this test
-        { "no_recovery", true },
         { "block_size", 131072 },
         { "bitmap_granularity", 4096 },
     });
@@ -2923,9 +2922,6 @@ void test_tombstone_object_counters()
 
     inode_t inode = INODE_WITH_POOL(1, 1);
     object_id oid_a = { .inode = inode, .stripe = 0 };
-    // stripe holds the byte offset of the parity stripe: offset 131072 with
-    // pg_block_size 131072
-    object_id oid_b = { .inode = inode, .stripe = 131072 };
     // A v1 is stable on both members, B is absent
     f.reply_local_list({ { oid_a, 1 } }, 1);
     f.reply_peer_list(2, { { oid_a, 1 } }, 1);
@@ -2958,8 +2954,9 @@ void test_tombstone_object_counters()
         assert(rv == 4096);
         delete op;
     };
-    // Delete driven to completion: fact read, then a tombstone with one new
-    // version locally and on the peer. Phantom deletes (ENOENT fact) stop at
+    // Delete driven to completion: fact read, a tombstone with one new version
+    // locally and on the peer, then the inline erasure of the tombstone records -
+    // the reply must wait for the erasure. Phantom deletes (ENOENT fact) stop at
     // the fact read when the PG isn't LEFT_ON_DEAD
     auto delete_object = [&](uint64_t offset, int64_t zr_ret, uint64_t zr_ver, int64_t *rv_out)
     {
@@ -2987,6 +2984,16 @@ void test_tombstone_object_counters()
             assert(st->req.sec_del.version == new_ver);
             st->reply.sec_del.version = new_ver;
             f.peer_complete(st, 0);
+            // The reply must stay blocked until the records are erased
+            assert(rv == -1);
+            auto *bd = f.bs->take(BS_OP_DELETE);
+            assert(bd->version == new_ver);
+            bd->retval = 0;
+            bd->callback(bd);
+            auto *sd = f.peer_take(2, OSD_OP_SEC_DELETE);
+            assert(sd->req.sec_del.version == new_ver);
+            sd->reply.sec_del.version = new_ver;
+            f.peer_complete(sd, 0);
         }
         *rv_out = rv;
         delete op;
@@ -2996,43 +3003,149 @@ void test_tombstone_object_counters()
     write_object(131072, -ENOENT, 0, 1);
     assert(pg.total_count == 2 && pg.clean_count == 2);
 
-    // Deleting A turns it into a tombstone head: still counted, no longer clean
+    // Deleting A fully erases it: the object leaves total_count in one step
+    // and is never registered as a tombstone head
     int64_t rv = -1;
     delete_object(0, 0, 1, &rv);
     assert(rv == 0);
-    assert(pg.tomb_objects.count(oid_a) == 1);
-    assert(pg.total_count == 2 && pg.clean_count == 1);
-
-    // A repeated delete of the tombstoned object moves no counter
-    delete_object(0, -ENODATA, 2, &rv);
-    assert(rv == 0);
-    assert(pg.total_count == 2 && pg.clean_count == 1);
-
-    // Recreating over the tombstone head: total_count already counted the head,
-    // only clean_count comes back
-    write_object(0, -ENODATA, 3, 4);
     assert(pg.tomb_objects.empty());
+    assert(pg.total_count == 1 && pg.clean_count == 1);
+
+    // A repeated delete finds nothing (the record is already erased) and moves
+    // no counter
+    delete_object(0, -ENOENT, 0, &rv);
+    assert(rv == 0);
+    assert(pg.total_count == 1 && pg.clean_count == 1);
+
+    // A fresh recreation over the erased object is counted again
+    write_object(0, -ENOENT, 0, 1);
     assert(pg.total_count == 2 && pg.clean_count == 2);
 
     // Deleting B follows the same accounting
     rv = -1;
     delete_object(131072, 0, 1, &rv);
     assert(rv == 0);
-    assert(pg.tomb_objects.count(oid_b) == 1);
-    assert(pg.total_count == 2 && pg.clean_count == 1);
+    assert(pg.tomb_objects.empty());
+    assert(pg.total_count == 1 && pg.clean_count == 1);
 
-    // A phantom delete (LEFT_ON_DEAD remedy) of an object absent everywhere in
-    // an active non-LEFT_ON_DEAD PG is a no-op success and touches no counter
+    // A phantom delete of an object absent everywhere in an active non-LEFT_ON_DEAD
+    // PG is a no-op success and touches no counter
     rv = -1;
     delete_object(262144, -ENOENT, 0, &rv);
     assert(rv == 0);
-    assert(pg.total_count == 2 && pg.clean_count == 1);
+    assert(pg.total_count == 1 && pg.clean_count == 1);
 
     printf("test_tombstone_object_counters passed\n");
 }
 
-// Phase 2 (forget) completion takes the object out of total_count - it stops
-// existing even as a tombstone head - and a fresh recreation is counted again
+// The inline cleanup inside the delete machine must follow the order:
+// tombstone records first, then misplaced copies (copies outside the current
+// set), then the tombstone records themselves. The reply waits for all of it
+void test_tombstone_inline_misplaced()
+{
+    printf("test_tombstone_inline_misplaced\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.construct(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.osd->start();
+    f.bs->tombstones = true;
+    f.connect_peer(2);
+    f.connect_peer(3);
+
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    object_id oid_a = { .inode = inode, .stripe = 0 };
+    f.reply_local_list({ { oid_a, 1 } }, 1);
+    f.reply_peer_list(2, { { oid_a, 1 } }, 1);
+    f.pump();
+    pg_t & pg = f.pg(1, 1);
+    assert(pg.state == PG_ACTIVE && pg.enable_tombstones);
+    assert(pg.total_count == 1 && pg.clean_count == 1);
+
+    // Seed a third copy on OSD 3 that isn't in the set -> misplaced state
+    pg_osd_set_t set3 = {
+        { .role = 0, .osd_num = 1, .loc_bad = 0 },
+        { .role = 0, .osd_num = 2, .loc_bad = 0 },
+        { .role = 0, .osd_num = 3, .loc_bad = 0 },
+    };
+    pg_osd_set_state_t *st = f.add_object_to_set(pg, oid_a, set3, pg.state, 0);
+    assert(st != NULL);
+
+    int64_t rv = -1;
+    auto *del = new osd_op_t();
+    del->op_type = OSD_OP_IN;
+    del->client_id = 0;
+    del->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    del->req.rw.header.id = 1;
+    del->req.rw.header.opcode = OSD_OP_DELETE;
+    del->req.rw.inode = inode;
+    del->req.rw.offset = 0;
+    del->req.rw.len = 0;
+    del->callback = [&rv](osd_op_t *o) { rv = o->reply.hdr.retval; };
+    f.exec(del);
+    {
+        auto *zr = f.bs->take(BS_OP_READ);
+        assert(zr->len == 0);
+        zr->version = 1;
+        zr->retval = 0;
+        zr->callback(zr);
+    }
+    // 1) Tombstone v2 goes to every member including the misplaced OSD 3
+    {
+        auto *bt = f.bs->take(BS_OP_TOMBSTONE);
+        assert(bt->version == 2);
+        bt->retval = 0;
+        bt->callback(bt);
+    }
+    for (osd_num_t peer : { 2, 3 })
+    {
+        auto *st_op = f.peer_take(peer, OSD_OP_SEC_TOMBSTONE);
+        assert(st_op->req.sec_del.version == 2);
+        st_op->reply.sec_del.version = 2;
+        f.peer_complete(st_op, 0);
+    }
+    assert(rv == -1);
+    // 2) The misplaced copy on OSD 3 is erased
+    {
+        auto *sd3 = f.peer_take(3, OSD_OP_SEC_DELETE);
+        assert(sd3->req.sec_del.version == 2);
+        sd3->reply.sec_del.version = 2;
+        f.peer_complete(sd3, 0);
+    }
+    assert(rv == -1);
+    // 3) Only then the tombstone records on the current set are erased
+    {
+        auto *bd = f.bs->take(BS_OP_DELETE);
+        assert(bd->version == 2);
+        bd->retval = 0;
+        bd->callback(bd);
+    }
+    {
+        auto *sd = f.peer_take(2, OSD_OP_SEC_DELETE);
+        assert(sd->req.sec_del.version == 2);
+        sd->reply.sec_del.version = 2;
+        f.peer_complete(sd, 0);
+    }
+    assert(rv == 0);
+    assert(pg.tomb_objects.empty());
+    assert(pg.misplaced_objects.count(oid_a) == 0);
+    assert(pg.total_count == 0);
+    delete del;
+
+    printf("test_tombstone_inline_misplaced passed\n");
+}
+
+// When the inline cleanup fails halfway the delete machine must register the
+// tombstone and the phase-2 sweep has to finish the job. Phase 2 completion
+// takes the object out of total_count - it stops existing even as a tombstone
+// head - and a fresh recreation is counted again
 void test_tombstone_forget_counters()
 {
     printf("test_tombstone_forget_counters\n");
@@ -3060,7 +3173,9 @@ void test_tombstone_forget_counters()
     assert(pg.state == PG_ACTIVE && pg.enable_tombstones);
     assert(pg.total_count == 1 && pg.clean_count == 1);
 
-    // Delete A: tombstone v2 lands on both members; the head is still counted
+    // Delete A: tombstone v2 lands on both members, then the inline cleanup
+    // erases the records - but the local erasure fails, so the machine has to
+    // register the tombstone and reply success anyway
     int64_t rv = -1;
     auto *del = new osd_op_t();
     del->op_type = OSD_OP_IN;
@@ -3085,12 +3200,25 @@ void test_tombstone_forget_counters()
         st->reply.sec_del.version = 2;
         f.peer_complete(st, 0);
     }
+    {
+        auto *bd = f.bs->take(BS_OP_DELETE);
+        assert(bd->version == 2);
+        bd->retval = -EIO;
+        bd->callback(bd);
+    }
+    {
+        auto *sd = f.peer_take(2, OSD_OP_SEC_DELETE);
+        assert(sd->req.sec_del.version == 2);
+        sd->reply.sec_del.version = 2;
+        f.peer_complete(sd, 0);
+    }
     assert(rv == 0);
     assert(pg.tomb_objects.count(oid_a) == 1);
     assert(pg.total_count == 1 && pg.clean_count == 0);
 
     // The sweep is picked up from the event loop and starts with a version
-    // lookup: local zero-read + peer SEC_READ both answer -ENODATA v2
+    // lookup: the local zero-read still finds the record (-ENODATA v2), the
+    // peer has already erased it (-ENOENT)
     f.pump();
     {
         auto *zr = f.bs->take(BS_OP_READ, false);
@@ -3106,8 +3234,7 @@ void test_tombstone_forget_counters()
         auto *sr = f.peer_take_opt(2, OSD_OP_SEC_READ);
         if (sr)
         {
-            sr->reply.sec_rw.version = 2;
-            f.peer_complete(sr, -ENODATA);
+            f.peer_complete(sr, -ENOENT);
         }
     }
     // Then the erasures: outdated data copies first (if any), tombstone records
@@ -4592,6 +4719,7 @@ int main(int narg, char *args[])
     test_delete_waits_only_for_covered_objects();
     test_replicated_add_object_to_set_degraded();
     test_tombstone_object_counters();
+    test_tombstone_inline_misplaced();
     test_tombstone_forget_counters();
     return 0;
 }

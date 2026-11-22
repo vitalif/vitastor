@@ -6,6 +6,7 @@
 
 #include "osd_primary.h"
 #include "allocator.h"
+#include "util/small_vector.h"
 
 // Delete supersedes the whole version chain below it. Forget the object in the global
 // unstable write set, then wait while some dispatched SYNC still has it in its snapshot.
@@ -114,6 +115,8 @@ void osd_t::continue_primary_del(osd_op_t *cur_op)
     else if (op_data->st == 3) goto resume_3;
     else if (op_data->st == 4) goto resume_4;
     else if (op_data->st == 5) goto resume_5;
+    else if (op_data->st == 6) goto resume_6;
+    else if (op_data->st == 7) goto resume_7;
     else if (op_data->st == PG_EPOCH_WAIT_STATE) goto resume_10;
     assert(op_data->st == 0);
     if (!check_write_queue(cur_op, pg))
@@ -282,44 +285,20 @@ resume_5:
             pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
             return;
         }
-        // Remember the copy locations before the object state is dropped: the phase 2
-        // sweep has to reach outdated and misplaced copies too
-        pg_osd_set_t known_locs;
-        if (op_data->object_state)
+        if (immediate_commit != IMMEDIATE_ALL)
         {
-            for (auto & loc: op_data->object_state->osd_set)
+            // Mark PG and OSDs as dirty
+            dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
+            for (auto cl_it = msgr.clients.find(cur_op->client_id); cl_it != msgr.clients.end(); )
             {
-                known_locs.push_back(loc);
+                cl_it->second->dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
+                break;
             }
-        }
-        // Mark PG and OSDs as dirty
-        for (auto & chunk: (op_data->object_state ? op_data->object_state->osd_set : pg.cur_loc_set))
-        {
-            this->dirty_osds.insert(chunk.osd_num);
-        }
-        // Adjust PG stats after "instant stabilize", because we need object_state above.
-        // total_count includes tombstones, phantom delete is a tombstone for an absent object.
-        bool phantom = pg.enable_tombstones && !op_data->object_state && op_data->orig_ver == 0;
-        if (!op_data->object_state)
-        {
-            if (!phantom)
+            for (auto & chunk: pg.cur_loc_set)
             {
-                pg.clean_count--;
+                this->dirty_osds.insert(chunk.osd_num);
             }
-        }
-        else
-        {
-            remove_object_from_state(op_data->oid, &op_data->object_state, pg);
-            deref_object_state(pg, &op_data->object_state, true);
-        }
-        for (auto cl_it = msgr.clients.find(cur_op->client_id); cl_it != msgr.clients.end(); )
-        {
-            cl_it->second->dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
-            break;
-        }
-        dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
-        if (immediate_commit == IMMEDIATE_NONE)
-        {
+            // Autosync
             unstable_write_count++;
             if (unstable_write_count >= autosync_writes)
             {
@@ -327,19 +306,90 @@ resume_5:
                 autosync();
             }
         }
+        // total_count includes tombstones, phantom delete is a tombstone for an absent object
         if (!pg.enable_tombstones)
         {
-            // Legacy delete: the object ceases to exist
+            if (!op_data->object_state)
+            {
+                pg.clean_count--;
+            }
+            else
+            {
+                remove_object_from_state(op_data->oid, &op_data->object_state, pg);
+                deref_object_state(pg, &op_data->object_state, true);
+            }
             pg.total_count--;
         }
-        else if (phantom)
+        else
         {
-            pg.total_count++;
-        }
-        if (pg.enable_tombstones)
-        {
-            // Register the object as a tombstone
-            register_tombstone(op_data, pg, true, &known_locs);
+            // Cleanup tombstones instantly when possible
+            bool inline_forget = immediate_commit == IMMEDIATE_ALL && !(pg.state & PG_LEFT_ON_DEAD);
+            bool phantom = !op_data->object_state && op_data->orig_ver == 0;
+            if (phantom)
+            {
+                pg.total_count++;
+            }
+            else if (!op_data->object_state)
+            {
+                pg.clean_count--;
+            }
+            if (!inline_forget)
+            {
+                // Remember the copy locations before the object state is dropped: the phase 2
+                // sweep has to reach outdated and misplaced copies too
+                pg_osd_set_t known_locs;
+                if (op_data->object_state)
+                {
+                    // FIXME: Remove known_locs
+                    for (auto & loc: op_data->object_state->osd_set)
+                    {
+                        known_locs.push_back(loc);
+                    }
+                    remove_object_from_state(op_data->oid, &op_data->object_state, pg);
+                    deref_object_state(pg, &op_data->object_state, true);
+                }
+                register_tombstone(op_data, pg, true, &known_locs);
+            }
+            else
+            {
+                // First erase misplaced copies without tombstones
+                bool rep = pg.scheme == POOL_SCHEME_REPLICATED;
+                if (op_data->object_state)
+                {
+                    small_vector_t<obj_ver_osd_t, 16> chunks;
+                    for (auto & loc : op_data->object_state->osd_set)
+                    {
+                        if (loc.osd_num == 0)
+                            continue;
+                        bool in_cur = false;
+                        for (auto & c : pg.cur_loc_set)
+                            if (c.osd_num == loc.osd_num && (rep || c.role == loc.role))
+                                in_cur = true;
+                        if (!in_cur)
+                        {
+                            chunks.push_back((obj_ver_osd_t){
+                                .osd_num = loc.osd_num,
+                                .oid = {
+                                    .inode = op_data->oid.inode,
+                                    .stripe = op_data->oid.stripe | (rep ? 0 : loc.role),
+                                },
+                                .version = op_data->fact_ver,
+                            });
+                        }
+                    }
+                    if (chunks.size() > 0)
+                    {
+                        // handle_primary_subop st++s on batch completion -> resume_6
+                        op_data->st = 5;
+                        submit_primary_del_batch(cur_op, chunks.data(), chunks.size(), false);
+                        if (op_data->n_subops > 0)
+                        {
+                            return;
+                        }
+                    }
+                }
+                goto resume_6;
+            }
         }
     }
     cur_op->reply.hdr.retval = 0;
@@ -358,6 +408,74 @@ resume_5:
             {
                 left_on_dead[i] = pg.dead_peers[i];
             }
+        }
+    }
+    goto continue_others;
+resume_6:
+    // Inline cleanup, misplaced copies are erased (or there were none)
+    cur_op->reply.hdr.retval = 0;
+    if (op_data->errors > 0)
+    {
+        goto inline_fallback;
+    }
+    {
+        // Step 2: erase the tombstone records themselves
+        bool rep = pg.scheme == POOL_SCHEME_REPLICATED;
+        std::vector<obj_ver_osd_t> chunks;
+        for (auto & loc : pg.cur_loc_set)
+        {
+            if (loc.osd_num != 0)
+            {
+                chunks.push_back((obj_ver_osd_t){
+                    .osd_num = loc.osd_num,
+                    .oid = {
+                        .inode = op_data->oid.inode,
+                        .stripe = op_data->oid.stripe | (rep ? 0 : loc.role),
+                    },
+                    .version = op_data->fact_ver,
+                });
+            }
+        }
+        // handle_primary_subop st++s on batch completion -> resume_7
+        op_data->st = 6;
+        submit_primary_del_batch(cur_op, chunks.data(), chunks.size(), false);
+        if (op_data->n_subops > 0)
+        {
+            return;
+        }
+        goto resume_7;
+    }
+resume_7:
+    if (op_data->errors > 0)
+    {
+        goto inline_fallback;
+    }
+    // The object is fully erased
+    remove_object_from_state(op_data->oid, &op_data->object_state, pg);
+    deref_object_state(pg, &op_data->object_state, true);
+    if (pg.state & PG_ACTIVE)
+    {
+        pg.total_count--;
+        if (immediate_commit != IMMEDIATE_ALL)
+        {
+            dirty_pgs.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
+        }
+    }
+    goto continue_others;
+inline_fallback:
+    {
+        // Cleanup failed halfway - register the tombstone for async cleanup
+        pg_osd_set_t known_locs;
+        if (op_data->object_state)
+        {
+            for (auto & loc : op_data->object_state->osd_set)
+                known_locs.push_back(loc);
+        }
+        remove_object_from_state(op_data->oid, &op_data->object_state, pg);
+        deref_object_state(pg, &op_data->object_state, true);
+        if (pg.state & PG_ACTIVE)
+        {
+            register_tombstone(op_data, pg, true, &known_locs);
         }
     }
 continue_others:
@@ -620,7 +738,6 @@ resume_2:
         }
         // First erase all non-tombstone copies; if there were any, phase 2
         // waits at resume_3 for a sync covering these erasures
-        // FIXME2: Non-batch with IMMEDIATE_ALL, in that case all of it should happen in continue_primary_delete.
         for (auto & loc : op->state->osd_set)
         {
             if (!(loc.loc_bad & LOC_TOMB) && (loc.loc_bad & LOC_OUTDATED))
