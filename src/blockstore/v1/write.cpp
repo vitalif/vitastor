@@ -842,9 +842,10 @@ resume_4:
         }
         if (imm && (dirty_it->second.state & BS_ST_TYPE_MASK) == BS_ST_BIG_WRITE)
         {
-            // Unblock small writes
+            // Unblock small writes. The ones after the next big write wait for that one
             dirty_it++;
-            while (dirty_it != dirty_db.end() && dirty_it->first.oid == op->oid)
+            while (dirty_it != dirty_db.end() && dirty_it->first.oid == op->oid &&
+                !IS_BIG_WRITE(dirty_it->second.state))
             {
                 if ((dirty_it->second.state & BS_ST_WORKFLOW_MASK) == BS_ST_WAIT_BIG)
                 {
