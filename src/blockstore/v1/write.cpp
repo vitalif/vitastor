@@ -353,7 +353,7 @@ bool blockstore_impl_t::enqueue_write(blockstore_op_t *op)
 void blockstore_impl_t::unshift_stable_flush(obj_ver_id ov)
 {
     auto dirty_it = dirty_db.find(ov);
-    if (dirty_it != dirty_db.end() && IS_STABLE(dirty_it->second.state))
+    if (dirty_it != dirty_db.end() && IS_STABLE(dirty_it->second.state) && !flusher->requeue_after_flush(ov))
     {
         flusher->unshift_flush(ov, true);
     }
@@ -926,6 +926,7 @@ void blockstore_impl_t::mark_not_dirty(int journal_sector)
         (new_ds + (new_ds >= journal.used_start ? 0 : journal.len)))
     {
         journal.dirty_start = new_ds;
+        flusher->wakeup_on_journal_written();
     }
 }
 

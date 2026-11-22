@@ -176,6 +176,22 @@ void journal_flusher_t::unshift_flush(obj_ver_id ov, bool force)
     }
 }
 
+// If the object is being flushed, let that flush requeue <ov> when it finishes. Queueing it now
+// would leave it in the queue after the flush erases it, and it would hide newer versions
+bool journal_flusher_t::requeue_after_flush(obj_ver_id ov)
+{
+    auto repeat_it = sync_to_repeat.find(ov.oid);
+    if (repeat_it == sync_to_repeat.end())
+    {
+        return false;
+    }
+    if (repeat_it->second < ov.version)
+    {
+        repeat_it->second = ov.version;
+    }
+    return true;
+}
+
 void journal_flusher_t::remove_flush(object_id oid)
 {
 #ifdef BLOCKSTORE_DEBUG
@@ -229,6 +245,17 @@ void journal_flusher_t::mark_trim_possible()
 void journal_flusher_t::release_trim()
 {
     trim_wanted--;
+}
+
+// The flusher puts back entries whose journal sector isn't written yet and stops if it finds
+// nothing else. Writing the sector makes them flushable, and nothing else may wake it then
+void journal_flusher_t::wakeup_on_journal_written()
+{
+    if (!dequeuing && flush_queue.size() && (flush_queue.size() >= flusher_start_threshold || trim_wanted > 0))
+    {
+        dequeuing = true;
+        bs->ringloop->wakeup();
+    }
 }
 
 void journal_flusher_t::dump_diagnostics()

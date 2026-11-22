@@ -132,8 +132,10 @@ public:
     void mark_trim_possible();
     void request_trim();
     void release_trim();
+    void wakeup_on_journal_written();
     void enqueue_flush(obj_ver_id oid);
     void unshift_flush(obj_ver_id oid, bool force);
+    bool requeue_after_flush(obj_ver_id ov);
     void remove_flush(object_id oid);
     void dump_diagnostics();
     bool is_mutated(uint64_t clean_loc);
