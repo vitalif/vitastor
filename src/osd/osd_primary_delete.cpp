@@ -123,6 +123,8 @@ void osd_t::continue_primary_del(osd_op_t *cur_op)
         return;
     }
 resume_1:
+    // The OSD always reports incomplete deletions - with or without tombstones
+    cur_op->reply.del.flags = OSD_DEL_SUPPORT_LEFT_ON_DEAD;
     // Determine which OSDs contain this object and delete it
     op_data->prev_set = get_object_osd_set(pg, op_data->oid, &op_data->object_state);
     if (op_data->object_state)
@@ -369,21 +371,17 @@ resume_5:
         }
     }
     cur_op->reply.hdr.retval = 0;
-    if (!pg.enable_tombstones)
+    if (!pg.enable_tombstones && pg.dead_peers.size() > 0)
     {
         // Indicate possibly unfinished (left_on_dead) deletions - only if not a tombstone
-        cur_op->reply.del.flags = OSD_DEL_SUPPORT_LEFT_ON_DEAD;
-        if (pg.dead_peers.size() > 0)
+        int max_del = (OSD_PACKET_SIZE-sizeof(cur_op->reply.del)) / sizeof(uint32_t);
+        cur_op->reply.del.flags |= OSD_DEL_LEFT_ON_DEAD;
+        cur_op->reply.del.left_on_dead_count = pg.dead_peers.size() < max_del
+            ? pg.dead_peers.size() : max_del;
+        uint32_t *left_on_dead = (uint32_t*)((&cur_op->reply.del) + 1);
+        for (int i = 0; i < cur_op->reply.del.left_on_dead_count; i++)
         {
-            int max_del = (OSD_PACKET_SIZE-sizeof(cur_op->reply.del)) / sizeof(uint32_t);
-            cur_op->reply.del.flags |= OSD_DEL_LEFT_ON_DEAD;
-            cur_op->reply.del.left_on_dead_count = pg.dead_peers.size() < max_del
-                ? pg.dead_peers.size() : max_del;
-            uint32_t *left_on_dead = (uint32_t*)((&cur_op->reply.del) + 1);
-            for (int i = 0; i < cur_op->reply.del.left_on_dead_count; i++)
-            {
-                left_on_dead[i] = pg.dead_peers[i];
-            }
+            left_on_dead[i] = pg.dead_peers[i];
         }
     }
     goto continue_others;
