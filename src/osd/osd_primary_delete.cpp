@@ -46,9 +46,7 @@ bool osd_t::delete_purge_unstable(osd_op_t *cur_op)
 
 // Registers a tombstone on full or partial delete.
 // - all_applied means to not scan <subops>
-// - known_locs are extra copies the state knew about that are owed a cleanup too
-void osd_t::register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg,
-    bool all_applied, const pg_osd_set_t *known_locs)
+void osd_t::register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg, bool all_applied)
 {
     bool rep = pg.scheme == POOL_SCHEME_REPLICATED;
     pg_osd_set_t tomb_set;
@@ -80,11 +78,12 @@ void osd_t::register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg,
         tomb_set.push_back((pg_obj_loc_t){ .role = (uint64_t)role, .osd_num = osd_num, .loc_bad = LOC_OUTDATED });
     };
     if (op_data->object_state)
+    {
         for (auto & loc : op_data->object_state->osd_set)
             add_outdated(loc.role, loc.osd_num);
-    if (known_locs)
-        for (auto & loc : *known_locs)
-            add_outdated(loc.role, loc.osd_num);
+        remove_object_from_state(op_data->oid, &op_data->object_state, pg);
+        deref_object_state(pg, &op_data->object_state, true);
+    }
     if (!pg.tomb_objects.count(op_data->oid))
         tombstone_objects++;
     pg.add_object_to_state(op_data->oid, OBJ_TOMB, tomb_set);
@@ -233,18 +232,12 @@ resume_5:
                 {
                     // Some members have written the tombstone
                     // Remove the object from the old state
-                    pg_osd_set_t known_locs;
-                    if (op_data->object_state)
-                        for (auto & loc : op_data->object_state->osd_set)
-                            known_locs.push_back(loc);
-                    else if (op_data->orig_ver == 0)
+                    if (op_data->orig_ver == 0)
                     {
-                        // A tombstone appeared for a previously absent object -
-                        // it becomes a counted tombstone head like in the full path
+                        // Count a new tombstone for a previously absent object
                         pg.total_count++;
                     }
-                    remove_object_from_state(op_data->oid, &op_data->object_state, pg);
-                    register_tombstone(op_data, pg, false, &known_locs);
+                    register_tombstone(op_data, pg, false);
                 }
                 else if (op_data->subops)
                 {
@@ -331,18 +324,7 @@ resume_5:
             {
                 // Remember the copy locations before the object state is dropped: the phase 2
                 // sweep has to reach outdated and misplaced copies too
-                pg_osd_set_t known_locs;
-                if (op_data->object_state)
-                {
-                    // FIXME: Remove known_locs
-                    for (auto & loc: op_data->object_state->osd_set)
-                    {
-                        known_locs.push_back(loc);
-                    }
-                    remove_object_from_state(op_data->oid, &op_data->object_state, pg);
-                    deref_object_state(pg, &op_data->object_state, true);
-                }
-                register_tombstone(op_data, pg, true, &known_locs);
+                register_tombstone(op_data, pg, true);
             }
             else
             {
@@ -457,20 +439,10 @@ resume_7:
     }
     goto continue_others;
 inline_fallback:
+    // Cleanup failed halfway - register the tombstone for async cleanup
+    if (pg.state & PG_ACTIVE)
     {
-        // Cleanup failed halfway - register the tombstone for async cleanup
-        pg_osd_set_t known_locs;
-        if (op_data->object_state)
-        {
-            for (auto & loc : op_data->object_state->osd_set)
-                known_locs.push_back(loc);
-        }
-        remove_object_from_state(op_data->oid, &op_data->object_state, pg);
-        deref_object_state(pg, &op_data->object_state, true);
-        if (pg.state & PG_ACTIVE)
-        {
-            register_tombstone(op_data, pg, true, &known_locs);
-        }
+        register_tombstone(op_data, pg, true);
     }
 continue_others:
     osd_op_t *next_op = NULL;

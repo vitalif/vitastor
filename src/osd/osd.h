@@ -436,7 +436,7 @@ class osd_t
     bool submit_to_osd(osd_op_t *subop, osd_num_t osd_num);
     void submit_primary_del_subops(osd_op_t *cur_op, osd_num_t *cur_set, uint64_t set_size, pg_osd_set_t & loc_set, bool as_tombstone = false);
     void submit_primary_del_batch(osd_op_t *cur_op, obj_ver_osd_t *chunks_to_delete, int chunks_to_delete_count, bool as_tombstone = false);
-    void register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg, bool all_applied, const pg_osd_set_t *known_locs);
+    void register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg, bool all_applied);
     void submit_primary_sync_subops(osd_op_t *cur_op);
     void submit_primary_stab_subops(osd_op_t *cur_op);
     void submit_primary_rollback_subops(osd_op_t *cur_op, const osd_num_t* osd_set);
