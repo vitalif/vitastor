@@ -424,6 +424,28 @@ public:
         return cfg;
     }
 
+    // Never fall back to /dev/nbd0 when the device name is wrong or missing
+    static int get_dev_num(json11::Json cfg, bool required)
+    {
+        if (cfg["dev_num"].is_null())
+        {
+            if (required)
+            {
+                fprintf(stderr, "device name or number is missing\n");
+                exit(1);
+            }
+            return -1;
+        }
+        char c = 0;
+        int n = -1;
+        if (sscanf(cfg["dev_num"].as_string().c_str(), "%d%c", &n, &c) != 1 || n < 0)
+        {
+            fprintf(stderr, "invalid device name: %s, expected /dev/nbdN\n", cfg["dev_num"].as_string().c_str());
+            exit(1);
+        }
+        return n;
+    }
+
     void request_stop()
     {
         stop = true;
@@ -441,14 +463,7 @@ public:
         }
         else if (cfg["command"] == "unmap")
         {
-            if (!cfg["dev_num"].is_number() &&
-                cfg["dev_num"].string_value() != "0" &&
-                !cfg["dev_num"].uint64_value())
-            {
-                fprintf(stderr, "device name or number is missing\n");
-                exit(1);
-            }
-            ioctl_unmap(cfg["dev_num"].uint64_value(), cfg["force"].bool_value());
+            ioctl_unmap(get_dev_num(cfg, true), cfg["force"].bool_value());
         }
 #ifdef HAVE_NBD_NETLINK_H
         else if (cfg["command"] == "netlink-map")
@@ -461,7 +476,7 @@ public:
         }
         else if (cfg["command"] == "netlink-unmap")
         {
-            netlink_disconnect(cfg["dev_num"].uint64_value());
+            netlink_disconnect(get_dev_num(cfg, true));
         }
 #endif
         else if (cfg["command"] == "ls" || cfg["command"] == "list" || cfg["command"] == "list-mapped")
@@ -508,6 +523,7 @@ help:
     void start(json11::Json cfg, bool netlink, bool revive)
     {
         // Check options
+        int req_dev_num = get_dev_num(cfg, revive);
         if (cfg["image"].string_value() != "")
         {
             // Use image name
@@ -623,10 +639,7 @@ help:
         if (netlink)
         {
 #ifdef HAVE_NBD_NETLINK_H
-            if (!cfg["dev_num"].is_null())
-            {
-                dev_num = (int)cfg["dev_num"].uint64_value();
-            }
+            dev_num = req_dev_num;
             uint64_t flags = NBD_FLAG_SEND_FLUSH;
             uint64_t cflags = 0;
             if (!cfg["readonly"].is_null() || !cfg["nbd_ro"].is_null())
@@ -655,14 +668,14 @@ help:
         }
         else
         {
-            if (!cfg["dev_num"].is_null())
+            if (req_dev_num >= 0)
             {
                 int r;
                 uint64_t flags = NBD_FLAG_SEND_FLUSH;
                 if (!cfg["readonly"].is_null())
                     flags |= NBD_FLAG_READ_ONLY;
-                dev_num = cfg["dev_num"].int64_value();
-                if ((r = run_nbd(sockfd, cfg["dev_num"].int64_value(), device_size, flags, nbd_timeout, bg)) != 0)
+                dev_num = req_dev_num;
+                if ((r = run_nbd(sockfd, req_dev_num, device_size, flags, nbd_timeout, bg)) != 0)
                 {
                     fprintf(stderr, "run_nbd: %s\n", strerror(-r));
                     exit(1);
