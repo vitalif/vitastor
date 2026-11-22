@@ -220,11 +220,3 @@ All other client-side components are based on the client library:
 - I like node.js better than any other dynamically-typed language interpreter
   because it's faster than any other interpreter in the world, has neutral C-like
   syntax and built-in event loop. That's why Monitor is implemented in node.js.
-
-## Known Problems
-
-- Deleting images in a degraded cluster may currently lead to objects reappearing
-  after dead OSDs come back, and in case of erasure-coded pools, they may even
-  reappear as incomplete. Just repeat the removal request again in this case.
-  This problem will be fixed in the future, along with the metadata disk storage
-  format update.
