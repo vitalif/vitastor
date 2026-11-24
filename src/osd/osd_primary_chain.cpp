@@ -187,7 +187,11 @@ int osd_t::collect_bitmap_requests(osd_op_t *cur_op, pg_t *pg, std::vector<bitma
                     read_target = cur_set[i];
                 }
             }
-            assert(read_target != 0);
+            if (!read_target)
+            {
+                // No copy left (incomplete object): fail the read as a plain read does
+                return -1;
+            }
             bitmap_requests.push_back((bitmap_request_t){
                 .osd_num = read_target,
                 .oid = cur_oid,

@@ -45,10 +45,19 @@ public:
     // Local bitmap reads go through read_bitmap() synchronously; record them
     // so tests can assert which chain elements were asked
     std::vector<object_id> read_bitmap_calls;
+    // What read_bitmap() returns for an object; others are absent
+    std::map<object_id, std::vector<uint8_t>> bitmaps;
     int read_bitmap(object_id oid, uint64_t target_version, void *bitmap, uint64_t *result_version) override
     {
         read_bitmap_calls.push_back(oid);
-        return -ENOENT;
+        auto it = bitmaps.find(oid);
+        if (it == bitmaps.end())
+            return -ENOENT;
+        if (bitmap)
+            memcpy(bitmap, it->second.data(), it->second.size());
+        if (result_version)
+            *result_version = 1;
+        return 0;
     }
 
     // Pop the first queued op with the given opcode. Aborts if none.
