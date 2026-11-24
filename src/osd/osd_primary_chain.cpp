@@ -447,10 +447,12 @@ int osd_t::submit_chained_read_requests(pg_t *pg, osd_op_t *cur_op)
             stripes[role].read_start = stripes[role].req_start;
             stripes[role].read_end = stripes[role].req_end;
         }
-        osd_num_t *cur_set = pg ? pg->cur_set.data() : &this->osd_num;
+        // Take the state on every attempt: check_corrupted_chained() compares it with the current one
+        osd_num_t *cur_set = pg
+            ? get_object_osd_set(*pg, cur_oid, &op_data->chain_states[chain_reads[cri].chain_pos])
+            : &this->osd_num;
         if (pg && pg->state != PG_ACTIVE)
         {
-            cur_set = get_object_osd_set(*pg, cur_oid, &op_data->chain_states[chain_reads[cri].chain_pos]);
             if (pg->scheme != POOL_SCHEME_REPLICATED)
             {
                 if (extend_missing_stripes(stripes, cur_set, pg->pg_data_size, pg->pg_size) < 0)
