@@ -47,12 +47,21 @@ public:
     std::vector<object_id> read_bitmap_calls;
     // What read_bitmap() returns for an object; others are absent
     std::map<object_id, std::vector<uint8_t>> bitmaps;
+    // Objects that only report a version, without a bitmap
+    std::map<object_id, uint64_t> bitmap_versions;
     int read_bitmap(object_id oid, uint64_t target_version, void *bitmap, uint64_t *result_version) override
     {
         read_bitmap_calls.push_back(oid);
         auto it = bitmaps.find(oid);
         if (it == bitmaps.end())
-            return -ENOENT;
+        {
+            auto vit = bitmap_versions.find(oid);
+            if (vit == bitmap_versions.end())
+                return -ENOENT;
+            if (result_version)
+                *result_version = vit->second;
+            return 0;
+        }
         if (bitmap)
             memcpy(bitmap, it->second.data(), it->second.size());
         if (result_version)

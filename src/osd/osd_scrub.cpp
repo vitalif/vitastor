@@ -785,7 +785,8 @@ void osd_t::scrub_recalc_state(osd_op_t *cur_op)
         "[PG %u/%u] Scrub detected deleted parts of object %jx:%jx, recalculating its state from version %ju\n",
         INODE_POOL(op_data->oid.inode), op_data->pg_num, op_data->oid.inode, op_data->oid.stripe, target_ver
     );
-    op_data->object_state = mark_object(*op_data->pg, op_data->oid, op_data->object_state, false, [op_data, target_ver](pg_osd_set_t & new_set)
+    // We hold the state pinned, so the swap transfers the pin to the new state
+    op_data->object_state = mark_object(*op_data->pg, op_data->oid, op_data->object_state, true, [op_data, target_ver](pg_osd_set_t & new_set)
     {
         int changes = 0;
         for (int i = new_set.size()-1; i >= 0; i--)

@@ -548,7 +548,8 @@ pg_osd_set_state_t *osd_t::mark_object(pg_t & pg, object_id oid, pg_osd_set_stat
     }
     // Insert object into the new state and retry
     object_state = add_object_to_set(pg, oid, new_set, old_pg_state, 2);
-    if (ref)
+    // NULL means the object became clean
+    if (ref && object_state)
     {
         object_state->ref_count++;
     }
