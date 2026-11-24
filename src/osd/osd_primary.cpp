@@ -409,6 +409,13 @@ resume_1:
 resume_2:
     if (op_data->errors > 0)
     {
+        if (pg && !(pg->state & PG_ACTIVE))
+        {
+            // The PG stopped under the read: peering rebuilds the object states, so
+            // don't judge the copies by the stale ones. The client repeats the read
+            finish_read_op(cur_op, -EPIPE);
+            return;
+        }
         if (pg && (op_data->errcode == -EIO || op_data->errcode == -EDOM))
         {
             // A raw -ENOENT behind the -EIO means a copy was removed while the read

@@ -53,6 +53,8 @@ resume_4:
     // FIXME: Check fact_ver mismatch here too
     if (op_data->errors > 0)
     {
+        if (pg && !(pg->state & PG_ACTIVE))
+            op_data->errcode = -EPIPE; // the PG stopped: don't judge the copies, as in continue_primary_read()
         if (pg && (op_data->errcode == -EIO || op_data->errcode == -EDOM))
         {
             // Handle corrupted reads and retry...
