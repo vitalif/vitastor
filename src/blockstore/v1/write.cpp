@@ -842,14 +842,18 @@ resume_4:
         }
         if (imm && (dirty_it->second.state & BS_ST_TYPE_MASK) == BS_ST_BIG_WRITE)
         {
-            // Unblock small writes. The ones after the next big write wait for that one
+            // Unblock small writes and the next big write (erase_dirty() makes big writes over a
+            // deletion wait too). The ones after the next big write wait for that one
             dirty_it++;
-            while (dirty_it != dirty_db.end() && dirty_it->first.oid == op->oid &&
-                !IS_BIG_WRITE(dirty_it->second.state))
+            while (dirty_it != dirty_db.end() && dirty_it->first.oid == op->oid)
             {
                 if ((dirty_it->second.state & BS_ST_WORKFLOW_MASK) == BS_ST_WAIT_BIG)
                 {
                     dirty_it->second.state = (dirty_it->second.state & ~BS_ST_WORKFLOW_MASK) | BS_ST_IN_FLIGHT;
+                }
+                if (IS_BIG_WRITE(dirty_it->second.state))
+                {
+                    break;
                 }
                 dirty_it++;
             }
