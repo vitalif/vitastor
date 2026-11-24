@@ -53,7 +53,7 @@ void osd_t::register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg, bool a
     if (all_applied)
     {
         for (auto & loc : pg.cur_loc_set)
-            tomb_set.push_back((pg_obj_loc_t){ .role = loc.role, .osd_num = loc.osd_num, .loc_bad = LOC_TOMB });
+            tomb_set.push_back((pg_obj_loc_t){ .role = rep ? 0 : loc.role, .osd_num = loc.osd_num, .loc_bad = LOC_TOMB });
     }
     else
     {

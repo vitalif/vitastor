@@ -558,28 +558,27 @@ pg_osd_set_state_t *osd_t::mark_object(pg_t & pg, object_id oid, pg_osd_set_stat
 pg_osd_set_state_t *osd_t::mark_object_corrupted(pg_t & pg, object_id oid,
     pg_osd_set_state_t *prev_object_state, osd_rmw_stripe_t *stripes, bool ref)
 {
-    return mark_object(pg, oid, prev_object_state, ref, [&pg, stripes](pg_osd_set_t & new_set)
+    return mark_object(pg, oid, prev_object_state, ref, [stripes](pg_osd_set_t & new_set)
     {
         // Mark object chunk(s) as corrupted
         int changes = 0;
         for (auto chunk_it = new_set.begin(); chunk_it != new_set.end(); )
         {
             auto & chunk = *chunk_it;
-            int role = pg.scheme == POOL_SCHEME_REPLICATED ? 0 : chunk.role;
-            if (stripes[role].osd_num == chunk.osd_num)
+            if (stripes[chunk.role].osd_num == chunk.osd_num)
             {
-                if (stripes[role].not_exists)
+                if (stripes[chunk.role].not_exists)
                 {
                     changes++;
                     new_set.erase(chunk_it, chunk_it+1);
                     continue;
                 }
-                if (stripes[role].read_error && chunk.loc_bad != LOC_CORRUPTED)
+                if (stripes[chunk.role].read_error && chunk.loc_bad != LOC_CORRUPTED)
                 {
                     changes++;
                     chunk.loc_bad = LOC_CORRUPTED;
                 }
-                else if (stripes[role].read_end > 0 && !stripes[role].missing &&
+                else if (stripes[chunk.role].read_end > 0 && !stripes[chunk.role].missing &&
                     (chunk.loc_bad & LOC_CORRUPTED))
                 {
                     changes++;

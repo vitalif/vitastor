@@ -3038,6 +3038,72 @@ void test_tombstone_object_counters()
     printf("test_tombstone_object_counters passed\n");
 }
 
+// A tombstone registered for a later cleanup in a replicated pool must keep every
+// copy at role 0, like any other object state there: code indexing per-role arrays
+// by chunk.role (mark_object_corrupted's stripes) assumes it
+void test_tombstone_replicated_roles()
+{
+    printf("test_tombstone_replicated_roles\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 3, /*pg_minsize*/ 2, /*pg_count*/ 1,
+        { { 1, 2, 3 } });
+    // Without immediate_commit=all the tombstone is always registered, not erased inline
+    f.construct(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.osd->start();
+    f.bs->tombstones = true;
+    f.connect_peer(2);
+    f.connect_peer(3);
+
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    object_id oid = { .inode = inode, .stripe = 0 };
+    f.reply_local_list({ { oid, 1 } }, 1);
+    f.reply_peer_list(2, { { oid, 1 } }, 1);
+    f.reply_peer_list(3, { { oid, 1 } }, 1);
+    f.pump();
+    pg_t & pg = f.pg(1, 1);
+    assert(pg.state == PG_ACTIVE && pg.enable_tombstones);
+
+    int64_t rv = -1;
+    auto *op = new osd_op_t();
+    op->op_type = OSD_OP_IN;
+    op->client_id = 0;
+    op->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    op->req.rw.header.id = 1;
+    op->req.rw.header.opcode = OSD_OP_DELETE;
+    op->req.rw.inode = inode;
+    op->req.rw.offset = 0;
+    op->req.rw.len = 0;
+    op->callback = [&rv](osd_op_t *o) { rv = o->reply.hdr.retval; };
+    f.exec(op);
+    f.bs_zero_read_ok(1);
+    auto *bt = f.bs->take(BS_OP_TOMBSTONE);
+    assert(bt->version == 2);
+    bt->retval = 0;
+    bt->callback(bt);
+    for (osd_num_t peer: { 2, 3 })
+    {
+        auto *st = f.peer_take(peer, OSD_OP_SEC_TOMBSTONE);
+        st->reply.sec_del.version = 2;
+        f.peer_complete(st, 0);
+    }
+    assert(rv == 0);
+    delete op;
+
+    auto tomb_it = pg.tomb_objects.find(oid);
+    assert(tomb_it != pg.tomb_objects.end());
+    assert(tomb_it->second->osd_set.size() == 3);
+    for (auto & loc: tomb_it->second->osd_set)
+        assert(loc.role == 0);
+    printf("test_tombstone_replicated_roles passed\n");
+}
+
 // The inline cleanup inside the delete machine must follow the order:
 // tombstone records first, then misplaced copies (copies outside the current
 // set), then the tombstone records themselves. The reply waits for all of it
@@ -4911,6 +4977,7 @@ int main(int narg, char *args[])
     test_delete_waits_only_for_covered_objects();
     test_replicated_add_object_to_set_degraded();
     test_tombstone_object_counters();
+    test_tombstone_replicated_roles();
     test_tombstone_inline_misplaced();
     test_tombstone_forget_counters();
     return 0;
