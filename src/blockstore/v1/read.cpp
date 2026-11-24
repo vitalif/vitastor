@@ -941,6 +941,7 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
         if (dsk.csum_block_size)
         {
             // verify checksums if required
+            bool read_failed = op->retval < 0;
             auto & rv = PRIV(op)->read_vec;
             void *meta_block = NULL;
             if (dsk.csum_block_size > dsk.bitmap_granularity)
@@ -999,7 +1000,11 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
                         single_iov = { .iov_base = op->buf + rv[i].offset - op->offset, .iov_len = rv[i].len };
                     }
                     bool ok = true;
-                    if (rv[i].copy_flags & COPY_BUF_JOURNAL)
+                    if (read_failed)
+                    {
+                        // Nothing to verify, the failed read didn't fill the buffer
+                    }
+                    else if (rv[i].copy_flags & COPY_BUF_JOURNAL)
                     {
                         // SMALL_WRITE from journal
                         verify_journal_checksums(
@@ -1062,7 +1067,7 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
                         free_dirty_dyn_data(vec);
                         continue;
                     }
-                    if (vec.csum_buf && ((vec.copy_flags & COPY_BUF_JOURNAL) || !clean_changed))
+                    if (!read_failed && vec.csum_buf && ((vec.copy_flags & COPY_BUF_JOURNAL) || !clean_changed))
                     {
                         uint32_t *csum = (uint32_t*)vec.csum_buf;
                         for (size_t p = 0; p < vec.len; p += dsk.csum_block_size, csum++)

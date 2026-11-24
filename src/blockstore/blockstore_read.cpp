@@ -405,8 +405,8 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
     }
     if (PRIV(op)->pending_ops == 0)
     {
-        // verify checksums if required
-        if (dsk.csum_block_size && !verify_read_checksums(op))
+        // verify checksums if required, but not of a buffer that a failed read didn't fill
+        if (op->retval >= 0 && dsk.csum_block_size && !verify_read_checksums(op))
             op->retval = -EDOM;
         else if (op->retval == 0)
             op->retval = op->len;
