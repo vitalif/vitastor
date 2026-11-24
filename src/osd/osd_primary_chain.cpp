@@ -558,14 +558,25 @@ void osd_t::check_corrupted_chained(pg_t *pg, osd_op_t *cur_op)
     {
         object_id cur_oid = { .inode = op_data->chain_reads[cri].inode, .stripe = op_data->oid.stripe };
         osd_rmw_stripe_t *stripes = chain_stripes + op_data->chain_reads[cri].chain_pos*stripe_count;
-        bool corrupted = false;
+        bool corrupted = false, enoent = false, all_enoent = true;
         for (int i = 0; i < stripe_count; i++)
         {
             if (stripes[i].read_error)
-            {
                 corrupted = true;
-                break;
-            }
+            if (stripes[i].not_exists)
+                enoent = true;
+            else if (stripes[i].read_end)
+                all_enoent = false;
+        }
+        if (corrupted && enoent)
+        {
+            // As in continue_primary_read(): ENOENT while a write or delete runs on the object,
+            // or from every part read of a clean object, means it was deleted under the read,
+            // not that a copy is lost. Don't mark it; the retry reads the bitmaps again
+            pg_osd_set_state_t *cur_state = NULL;
+            get_object_osd_set(*pg, cur_oid, &cur_state);
+            if (pg->write_queue.find(cur_oid) != pg->write_queue.end() || all_enoent && !cur_state)
+                corrupted = false;
         }
         if (corrupted)
         {

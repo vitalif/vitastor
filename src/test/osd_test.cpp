@@ -1244,6 +1244,177 @@ void test_chained_read_eio_retry()
     printf("test_chained_read_eio_retry passed\n");
 }
 
+// A chained read gets raw -ENOENT from its parent layer's object while a delete of that
+// object is running. As for a plain read (test_read_enoent_waits_behind_running_delete),
+// that is a race, not corruption: no copy may be dropped from the object's OSD set, and
+// the deleted object must not stay degraded. Child inode 2 has parent inode 3, whose
+// object is clean on OSDs 1 and 2; the delete is applied locally and in flight to OSD 2.
+void test_chained_read_enoent_races_parent_delete(bool tombstones)
+{
+    printf("test_chained_read_enoent_races_parent_delete(tombstones=%d)\n", tombstones);
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.st_cli->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "child" },
+        { "parent_id", 3 },
+    }, 1);
+    f.st_cli->set("/vitastor/config/inode/1/3", json11::Json::object {
+        { "name", "parent" },
+    }, 1);
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+    // enable_tombstones is computed on peering, so set the store flag before the lists
+    f.bs->tombstones = tombstones;
+    f.connect_peer(2);
+
+    inode_t child_inode = INODE_WITH_POOL(1, 2);
+    inode_t parent_inode = INODE_WITH_POOL(1, 3);
+    object_id parent_oid = { .inode = parent_inode, .stripe = 0 };
+    f.reply_local_list({ { parent_oid, 1 } }, 1);
+    f.reply_peer_list(2, { { parent_oid, 1 } }, 1);
+    f.pump();
+    pg_t & pg = f.pg(1, 1);
+    assert(pg.state == PG_ACTIVE && pg.enable_tombstones == tombstones);
+    f.bs->bitmaps[parent_oid] = std::vector<uint8_t>(4, 0xff);
+
+    // Delete the parent object: fact read, then the local delete (or tombstone) and its subop to OSD 2
+    int local_op = tombstones ? BS_OP_TOMBSTONE : BS_OP_DELETE;
+    uint64_t peer_op = tombstones ? OSD_OP_SEC_TOMBSTONE : OSD_OP_SEC_DELETE;
+    const int NOT_DONE = 1;
+    int delete_retval = NOT_DONE;
+    auto *del = new osd_op_t();
+    del->op_type = OSD_OP_IN;
+    del->client_id = 0;
+    del->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    del->req.rw.header.id = 1;
+    del->req.rw.header.opcode = OSD_OP_DELETE;
+    del->req.rw.inode = parent_inode;
+    del->req.rw.offset = 0;
+    del->req.rw.len = 0;
+    del->callback = [&](osd_op_t *op) { delete_retval = op->reply.hdr.retval; };
+    f.exec(del);
+    f.bs_zero_read_ok(1);
+    auto *local_del = f.bs->take(local_op);
+    assert(f.peer_has_sent_op(2, peer_op));
+    assert(pg.write_queue.count(parent_oid) == 1);
+
+    int read_retval = NOT_DONE;
+    auto *read = new osd_op_t();
+    read->op_type = OSD_OP_IN;
+    read->client_id = 0;
+    read->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    read->req.rw.header.id = 2;
+    read->req.rw.header.opcode = OSD_OP_READ;
+    read->req.rw.inode = child_inode;
+    read->req.rw.offset = 0;
+    read->req.rw.len = 4096;
+    // The inode revision the client saw: that makes it a chained read
+    read->req.rw.meta_revision = 1;
+    read->callback = [&](osd_op_t *op) { read_retval = op->reply.hdr.retval; };
+    f.exec(read);
+    auto *parent_read = f.bs->take(BS_OP_READ);
+    assert(parent_read->oid == parent_oid && parent_read->len == 4096);
+    parent_read->retval = -ENOENT;
+    parent_read->callback(parent_read);
+    f.pump();
+    unsigned state_after_enoent = pg.state;
+
+    // Serve the read's subops: the local copy is gone, OSD 2 has v1 until its delete lands
+    bool peer_deleted = false;
+    auto serve_read = [&]()
+    {
+        for (int i = 0; i < 10 && read_retval == NOT_DONE; i++)
+        {
+            if (auto *rd = f.bs->take(BS_OP_READ, false))
+            {
+                assert(rd->oid == parent_oid);
+                rd->retval = -ENOENT;
+                rd->callback(rd);
+            }
+            else if (auto *bmp = f.peer_take_opt(2, OSD_OP_SEC_READ_BMP))
+            {
+                int n = bmp->req.sec_read_bmp.len / sizeof(obj_ver_id);
+                auto *ov = (obj_ver_id*)bmp->buf;
+                uint8_t *reply = (uint8_t*)calloc(n, 8 + 4);
+                for (int j = 0; j < n; j++)
+                {
+                    if (ov[j].oid == parent_oid && !peer_deleted)
+                    {
+                        *(uint64_t*)(reply + j*12) = 1;
+                        memset(reply + j*12 + 8, 0xff, 4);
+                    }
+                }
+                free(bmp->buf);
+                bmp->buf = reply;
+                f.peer_complete(bmp, n * (8 + 4));
+            }
+            else if (auto *rd2 = f.peer_take_opt(2, OSD_OP_SEC_READ))
+            {
+                assert(rd2->req.sec_rw.oid == parent_oid);
+                if (peer_deleted)
+                    f.peer_complete(rd2, -ENOENT);
+                else
+                {
+                    if (rd2->bitmap)
+                        memset(rd2->bitmap, 0xff, 4);
+                    rd2->reply.sec_rw.attr_len = 4;
+                    rd2->reply.sec_rw.version = 1;
+                    f.peer_complete(rd2, rd2->req.sec_rw.len);
+                }
+            }
+            else
+                break;
+            f.pump();
+        }
+    };
+    serve_read();
+
+    // The delete lands on both members
+    // A store zeroes the bitmap of a deleted object (the fixture keeps the last one when absent)
+    f.bs->bitmaps[parent_oid] = std::vector<uint8_t>(4, 0);
+    local_del->retval = 0;
+    local_del->callback(local_del);
+    peer_deleted = true;
+    auto *peer_del = f.peer_take(2, peer_op);
+    peer_del->reply.sec_del.version = peer_del->req.sec_del.version;
+    f.peer_complete(peer_del, 0);
+    f.pump();
+    if (tombstones)
+    {
+        // Inline erasure of the tombstone records
+        if (auto *bd = f.bs->take(BS_OP_DELETE, false))
+        {
+            bd->retval = 0;
+            bd->callback(bd);
+        }
+        if (auto *sd = f.peer_take_opt(2, OSD_OP_SEC_DELETE))
+        {
+            sd->reply.sec_del.version = sd->req.sec_del.version;
+            f.peer_complete(sd, 0);
+        }
+        f.pump();
+    }
+    assert(delete_retval == 0);
+    serve_read();
+
+    assert(state_after_enoent == PG_ACTIVE);
+    assert(read_retval == 4096);
+    assert(pg.state == PG_ACTIVE);
+    assert(!pg.degraded_objects.count(parent_oid) && !pg.incomplete_objects.count(parent_oid));
+
+    delete del;
+    delete read;
+    printf("test_chained_read_enoent_races_parent_delete(tombstones=%d) passed\n", tombstones);
+}
+
 void test_chained_read_large_chain_info()
 {
     printf("test_chained_read_large_chain_info\n");
@@ -4919,6 +5090,8 @@ int main(int narg, char *args[])
     test_ec33_chain_read_phantom_bitmap_source();
     test_ec33_chain_read_parent_tombstone();
     test_chained_read_eio_retry();
+    test_chained_read_enoent_races_parent_delete(false);
+    test_chained_read_enoent_races_parent_delete(true);
     test_ec_degraded_read_retry_resets_parity();
     test_repeer_forgets_unstable_writes(false);
     test_repeer_forgets_unstable_writes(true);
