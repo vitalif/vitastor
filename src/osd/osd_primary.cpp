@@ -541,10 +541,10 @@ pg_osd_set_state_t *osd_t::mark_object(pg_t & pg, object_id oid, pg_osd_set_stat
         return object_state;
     }
     int old_pg_state = pg.state;
+    pg_osd_set_state_t *old_state = object_state;
     if (object_state)
     {
         remove_object_from_state(oid, &object_state, pg, false);
-        deref_object_state(pg, &object_state, ref);
     }
     // Insert object into the new state and retry
     object_state = add_object_to_set(pg, oid, new_set, old_pg_state, 2);
@@ -552,6 +552,9 @@ pg_osd_set_state_t *osd_t::mark_object(pg_t & pg, object_id oid, pg_osd_set_stat
     {
         object_state->ref_count++;
     }
+    // Free the old state only now: callers detect the swap by comparing pointers,
+    // and a new state allocated at the freed address would look like no change
+    deref_object_state(pg, &old_state, ref);
     return object_state;
 }
 
