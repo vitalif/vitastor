@@ -174,6 +174,7 @@ void osd_t::continue_primary_list(osd_op_t *cur_op)
         !INODE_POOL(cur_op->req.sec_list.min_inode) ||
         INODE_NO_POOL(cur_op->req.sec_list.min_inode) != INODE_NO_POOL(cur_op->req.sec_list.max_inode) ||
         INODE_POOL(cur_op->req.sec_list.max_inode) != INODE_POOL(cur_op->req.sec_list.min_inode) ||
+        (cur_op->req.sec_list.max_stripe && cur_op->req.sec_list.min_stripe > cur_op->req.sec_list.max_stripe) ||
         cur_op->req.sec_list.stable_limit ||
         pool_cfg_it == st_cli->pool_config.end() ||
         (cur_op->req.sec_list.pg_stripe_size != 0 && cur_op->req.sec_list.pg_stripe_size != pool_cfg_it->second.pg_stripe_size) ||
