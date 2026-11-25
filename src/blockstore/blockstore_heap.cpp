@@ -2674,8 +2674,10 @@ int blockstore_heap_t::list_objects(uint32_t pg_num, object_id min_oid, object_i
             res_alloc = res_size+unstable_size+tombstone_size;
             res = (obj_ver_id*)realloc_or_die(res, sizeof(obj_ver_id) * res_alloc);
         }
-        memcpy(res + res_size, unstable, sizeof(obj_ver_id) * unstable_size);
-        memcpy(res + res_size+unstable_size, tombstone, sizeof(obj_ver_id) * tombstone_size);
+        if (unstable_size > 0)
+            memcpy(res + res_size, unstable, sizeof(obj_ver_id) * unstable_size);
+        if (tombstone_size > 0)
+            memcpy(res + res_size+unstable_size, tombstone, sizeof(obj_ver_id) * tombstone_size);
         free(unstable);
         free(tombstone);
     }

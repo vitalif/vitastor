@@ -110,7 +110,7 @@ resume_2:
             pg.inflight++;
             op_data->dirty_pgs[dpg] = dirty_pg_num;
             pg_del_counts[dpg] = pg.copies_to_delete_after_sync.size();
-            if (this->copies_to_delete_after_sync_count)
+            if (this->copies_to_delete_after_sync_count && pg.copies_to_delete_after_sync.size() > 0)
             {
                 assert(pg.copies_to_delete_after_sync.size() <= this->copies_to_delete_after_sync_count - op_data->copies_to_delete_count);
                 memcpy(

@@ -356,7 +356,8 @@ ssize_t disk_mock_t::copy_from_sqe(io_uring_sqe *sqe, uint8_t *to, uint64_t base
             cur = limit-done;
         if (trace)
             printf("%s: write %zu+%zu from %jx\n", name.c_str(), off, cur, (uint64_t)v[i].iov_base);
-        memcpy(to + off - base_offset, v[i].iov_base, cur);
+        if (cur > 0)
+            memcpy(to + off - base_offset, v[i].iov_base, cur);
         off += v[i].iov_len;
         done += cur;
     }
