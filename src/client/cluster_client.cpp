@@ -925,14 +925,6 @@ void cluster_client_t::execute_cas(cluster_op_t *op, bool nosync)
         cb(op);
         return;
     }
-    if ((op->opcode == OSD_OP_WRITE || op->opcode == OSD_OP_DELETE) && op->version && op->parts.size() > 1)
-    {
-        // Atomic writes to multiple stripes are unsupported
-        op->retval = -EINVAL;
-        auto cb = std::move(op->callback);
-        cb(op);
-        return;
-    }
     if (!(op->flags & OP_IMMEDIATE_COMMIT) && !nosync &&
         wb->has_dirty(op->inode, op->offset, op->len))
     {
@@ -956,6 +948,14 @@ void cluster_client_t::execute_cas(cluster_op_t *op, bool nosync)
     }
     if (!slice_rw(op))
     {
+        op->retval = -EINVAL;
+        auto cb = std::move(op->callback);
+        cb(op);
+        return;
+    }
+    if ((op->opcode == OSD_OP_WRITE || op->opcode == OSD_OP_DELETE) && op->version && op->parts.size() > 1)
+    {
+        // Atomic writes to multiple stripes are unsupported
         op->retval = -EINVAL;
         auto cb = std::move(op->callback);
         cb(op);
