@@ -759,6 +759,12 @@ help:
             ringloop->loop();
             ringloop->wait();
         }
+        if (watch && nbd_fd < 0)
+        {
+            // The device is disconnected and may already be mapped by someone else
+            cli->st_cli->close_watch(watch);
+            watch = NULL;
+        }
         cli->flush();
     }
 
