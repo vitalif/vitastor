@@ -2867,6 +2867,9 @@ void chaos_t::account(pending_t *p)
             check_read_result(p);
         return;
     }
+    // No reply will ever come (crash, takeover): the op may have applied anywhere
+    if (!p->done && objs[p->obj].vers[p->version].state == V_SUBMITTED)
+        objs[p->obj].vers[p->version].state = V_OPTIONAL;
     int64_t want = p->op->req.hdr.opcode == OSD_OP_WRITE ? (int64_t)p->op->req.rw.len : 0;
     bool ok = p->done && p->op->reply.hdr.retval == want;
     if (p->done && !ok)
