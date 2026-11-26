@@ -84,8 +84,7 @@ void osd_t::register_tombstone(osd_primary_op_data_t *op_data, pg_t & pg, bool a
         remove_object_from_state(op_data->oid, &op_data->object_state, pg);
         deref_object_state(pg, &op_data->object_state, true);
     }
-    if (!pg.tomb_objects.count(op_data->oid))
-        tombstone_objects++;
+    this->tombstone_objects++;
     pg.add_object_to_state(op_data->oid, OBJ_TOMB, tomb_set);
     if (immediate_commit != IMMEDIATE_ALL)
     {
@@ -744,6 +743,7 @@ resume_3:
             // OBJ_TOMB registration, so re-register the record set directly
             remove_object_from_state(oid, &op->state, pg, false);
             deref_object_state(pg, &op->state, true);
+            this->tombstone_objects++;
             op->state = pg.add_object_to_state(oid, OBJ_TOMB, new_set);
             op->state->ref_count++;
             report_pg_state(pg);
@@ -812,8 +812,10 @@ finish:
         }
         if (!forget && (pg.state & PG_ACTIVE))
         {
-            // Something failed - retry from the event loop
-            ringloop->set_immediate([this]() { continue_recovery(); });
+            // Something failed - retry tombstone cleanup from the event loop
+            recovery_last_pg = {};
+            recovery_last_oid = {};
+            peering_state = peering_state | OSD_RECOVERING;
         }
         // Release write_queue and continue other operations
         osd_op_t *next_op = NULL;

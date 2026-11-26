@@ -256,52 +256,35 @@ resume_6:
     else
     {
         // Deletes floored before the sync start are now durable everywhere
+        // One watermark covers the whole OSD
+        if (op_data->del_seq_snapshot > sync_del_done && tombstone_objects > 0)
         {
-            // One watermark covers the whole OSD
-            if (op_data->del_seq_snapshot > sync_del_done)
+            sync_del_done = op_data->del_seq_snapshot;
+            recovery_last_pg = {};
+            recovery_last_oid = {};
+            peering_state = peering_state | OSD_RECOVERING;
+        }
+        for (int i = 0; i < op_data->dirty_pg_count; i++)
+        {
+            if (op_data->dirty_pgs[i].pg_num == 0)
             {
-                sync_del_done = op_data->del_seq_snapshot;
+                continue;
             }
-            bool ready = false;
-            for (int i = 0; i < op_data->dirty_pg_count; i++)
+            auto pg_it = pgs.find(op_data->dirty_pgs[i]);
+            if (pg_it == pgs.end())
             {
-                if (op_data->dirty_pgs[i].pg_num == 0)
-                {
-                    continue;
-                }
-                auto pg_it = pgs.find(op_data->dirty_pgs[i]);
-                if (pg_it == pgs.end())
-                {
-                    continue;
-                }
-                for (auto dv = pg_it->second.del_version.begin(); dv != pg_it->second.del_version.end(); )
-                {
-                    if (dv->second.seq <= op_data->del_seq_snapshot)
-                    {
-                        dv = pg_it->second.del_version.erase(dv);
-                    }
-                    else
-                    {
-                        dv++;
-                    }
-                }
-                // Parked PGs are always dirty, so a tag under the watermark
-                // means its erasure was fsynced and phase 2 may run
-                for (auto & tag : pg_it->second.unsynced_deletes)
-                {
-                    if (tag.second <= sync_del_done)
-                    {
-                        ready = true;
-                        break;
-                    }
-                }
+                continue;
             }
-            if (ready)
+            for (auto dv = pg_it->second.del_version.begin(); dv != pg_it->second.del_version.end(); )
             {
-                // Re-scan from the start: the cursor may sit past the covered oids
-                recovery_last_pg = {};
-                recovery_last_oid = {};
-                ringloop->set_immediate([this]() { continue_recovery(); });
+                if (dv->second.seq <= op_data->del_seq_snapshot)
+                {
+                    dv = pg_it->second.del_version.erase(dv);
+                }
+                else
+                {
+                    dv++;
+                }
             }
         }
         if (op_data->copies_to_delete)

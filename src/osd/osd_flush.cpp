@@ -290,44 +290,51 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us)
         {
             auto & src = kind == OSD_REC_DEGRADED ? pg_it->second.degraded_objects :
                 kind == OSD_REC_MISPLACED ? pg_it->second.misplaced_objects : pg_it->second.tomb_objects;
-            if ((pg_it->second.state & mask) == check && pg_it->second.recovery_retry_us <= now_us && src.size() > 0 &&
-                (kind != OSD_REC_TOMBSTONE || !(pg_it->second.state & PG_LEFT_ON_DEAD)))
+            if ((pg_it->second.state & mask) != check || pg_it->second.recovery_retry_us > now_us || !src.size())
+                continue;
+            if (kind == OSD_REC_TOMBSTONE)
+            {
+                if (pg_it->second.state & PG_LEFT_ON_DEAD)
+                    continue;
+            }
+            else
             {
                 auto pool_it = st_cli->pool_config.find(pg_it->first.pool_id);
                 if (pool_it != st_cli->pool_config.end() && pool_it->second.backfillfull)
                 {
                     // Skip the pool
                     recovery_last_pg.pool_id++;
+                    recovery_last_pg.pg_num = 0;
                     goto restart;
                 }
-                // Restart scanning from the next object
-                for (auto obj_it = src.upper_bound(recovery_last_oid); obj_it != src.end(); obj_it++)
+            }
+            // Restart scanning from the next object
+            for (auto obj_it = src.upper_bound(recovery_last_oid); obj_it != src.end(); obj_it++)
+            {
+                if (kind == OSD_REC_TOMBSTONE)
                 {
-                    if (kind == OSD_REC_TOMBSTONE)
+                    // Cleanup must wait for the fsync of tombstone and misplaced deletions
+                    auto erase_it = pg_it->second.unsynced_deletes.find(obj_it->first);
+                    if (erase_it != pg_it->second.unsynced_deletes.end() &&
+                        erase_it->second > sync_del_done)
+                        continue;
+                }
+                if (recovery_ops.find(obj_it->first) == recovery_ops.end())
+                {
+                    op.kind = kind;
+                    recovery_pick = (kind + 1) % OSD_REC_MAX;
+                    recovery_last_oid = op.oid = obj_it->first;
+                    recovery_pg_done++;
+                    // Switch to another PG after recovery_pg_switch operations
+                    // to always mix all PGs during recovery but still benefit
+                    // from recovery queue depth greater than 1
+                    if (recovery_pg_done >= recovery_pg_switch)
                     {
-                        // Cleanup must wait for the fsync of tombstone and misplaced deletions
-                        auto erase_it = pg_it->second.unsynced_deletes.find(obj_it->first);
-                        if (erase_it != pg_it->second.unsynced_deletes.end() &&
-                            erase_it->second > sync_del_done)
-                            continue;
+                        recovery_pg_done = 0;
+                        recovery_last_pg.pg_num++;
+                        recovery_last_oid = {};
                     }
-                    if (recovery_ops.find(obj_it->first) == recovery_ops.end())
-                    {
-                        op.kind = kind;
-                        recovery_pick = (kind + 1) % OSD_REC_MAX;
-                        recovery_last_oid = op.oid = obj_it->first;
-                        recovery_pg_done++;
-                        // Switch to another PG after recovery_pg_switch operations
-                        // to always mix all PGs during recovery but still benefit
-                        // from recovery queue depth greater than 1
-                        if (recovery_pg_done >= recovery_pg_switch)
-                        {
-                            recovery_pg_done = 0;
-                            recovery_last_pg.pg_num++;
-                            recovery_last_oid = {};
-                        }
-                        return true;
-                    }
+                    return true;
                 }
             }
         }
@@ -363,11 +370,6 @@ void osd_t::submit_recovery_op(osd_recovery_op_t *op)
         } };
         cleanup_op->callback = [this, op](osd_op_t *qop)
         {
-            if (qop->reply.hdr.retval == -EPIPE)
-            {
-                // Cancelled by a repeer/stop - retry
-                ringloop->set_immediate([this]() { continue_recovery(); });
-            }
             // Deletes the queue op (op->osd_op) and the recovery_ops entry
             finish_recovery_op(op);
         };
