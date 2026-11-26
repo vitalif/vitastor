@@ -44,6 +44,7 @@ static void test_sync_error_leaves_no_timer()
     assert(err2 == "HTTP request timed out");
 
     http_close(cli);
+    http_destroy(cli);
     http_context_destroy(ctx);
     printf("test_sync_error_leaves_no_timer passed\n");
 }
