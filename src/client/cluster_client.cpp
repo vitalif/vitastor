@@ -925,7 +925,7 @@ void cluster_client_t::execute_cas(cluster_op_t *op, bool nosync)
         cb(op);
         return;
     }
-    if (!(op->flags & OP_IMMEDIATE_COMMIT) && !nosync &&
+    if ((!(op->flags & OP_IMMEDIATE_COMMIT) || enable_writeback) && !nosync &&
         wb->has_dirty(op->inode, op->offset, op->len))
     {
         cluster_op_t *sync_op = new cluster_op_t;
@@ -1322,7 +1322,7 @@ resume_2:
                 op->retval = op->len / pool_cfg.bitmap_granularity;
             }
         }
-        if (op->flush_id)
+        if (op->flush_id && !(op->flags & OP_IMMEDIATE_COMMIT))
         {
             wb->mark_flush_written(op->inode, op->offset, op->len, op->flush_id);
         }

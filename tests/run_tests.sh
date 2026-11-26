@@ -6,6 +6,7 @@ cd $(dirname $0)
 ./test_add_osd.sh
 
 ./test_cas.sh
+IMMEDIATE_COMMIT=1 ./test_cas.sh
 
 ./test_change_pg_count.sh
 SCHEME=ec ./test_change_pg_count.sh
