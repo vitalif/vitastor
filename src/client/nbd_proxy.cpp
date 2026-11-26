@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -888,12 +889,18 @@ help:
         json11::Json::object mapped;
         int dev_num = -1;
         int pid;
-        while (true)
+        // Not a counter: netlink devices can sit above nbds_max or above a destroyed device
+        DIR *sys_block = opendir("/sys/block");
+        while (sys_block)
         {
-            dev_num++;
-            snprintf(path, sizeof(path), "/sys/block/nbd%d", dev_num);
-            if (access(path, F_OK) != 0)
+            dirent *ent = readdir(sys_block);
+            if (!ent)
+            {
+                closedir(sys_block);
                 break;
+            }
+            if (sscanf(ent->d_name, "nbd%d", &dev_num) != 1)
+                continue;
             snprintf(path, sizeof(path), "/sys/block/nbd%d/pid", dev_num);
             std::string pid_str = read_file(path);
             if (pid_str == "")
