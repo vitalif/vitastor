@@ -21,6 +21,7 @@ struct image_changer_t
     std::string enc_key;
     json11::Json new_owner, new_owner_group, new_reader_group;
     bool down_ok = false;
+    bool with_snapshots = false;
     // interval between fsyncs
     int fsync_interval = 128;
 
@@ -28,6 +29,8 @@ struct image_changer_t
     inode_config_t cfg;
     json11::Json::array checks, success;
     bool has_children = false;
+    std::vector<std::string> snaps;
+    size_t snap_i = 0;
 
     int state = 0;
     std::function<bool(cli_result_t &)> cb;
@@ -44,6 +47,8 @@ struct image_changer_t
             goto resume_1;
         else if (state == 2)
             goto resume_2;
+        else if (state == 3)
+            goto resume_3;
         if (image_name == "")
         {
             result = (cli_result_t){ .err = EINVAL, .text = "Image name is missing" };
@@ -104,6 +109,20 @@ struct image_changer_t
             result = (cli_result_t){ .err = 0, .text = "No change", .data = parent->format_image(cfg) };
             state = 100;
             return;
+        }
+        if (with_snapshots && new_name != "" && new_name != image_name)
+        {
+            for (auto & ic: parent->cli->st_cli->inode_config)
+            {
+                if (ic.second.name.rfind(new_name+"@", 0) == 0)
+                {
+                    result = (cli_result_t){ .err = EEXIST, .text = "Image "+ic.second.name+" already exists" };
+                    state = 100;
+                    return;
+                }
+                if (ic.second.name.rfind(image_name+"@", 0) == 0)
+                    snaps.push_back(ic.second.name);
+            }
         }
         if ((new_size != 0 || force_size) && (cfg.size < new_size || !inc_size))
         {
@@ -272,6 +291,26 @@ resume_2:
             parent->cli->st_cli->inode_by_name.erase(image_name);
         }
         parent->cli->st_cli->insert_inode_config(cfg);
+        for (; snap_i < snaps.size(); snap_i++)
+        {
+            cb = parent->start_modify(json11::Json::object {
+                { "image", snaps[snap_i] },
+                { "rename", new_name+snaps[snap_i].substr(image_name.size()) },
+            });
+resume_3:
+            while (!cb(result))
+            {
+                state = 3;
+                return;
+            }
+            cb = NULL;
+            if (result.err)
+            {
+                result.text = "Image "+image_name+" is renamed to "+new_name+", but its snapshot "+snaps[snap_i]+" is not: "+result.text;
+                state = 100;
+                return;
+            }
+        }
         result = (cli_result_t){
             .err = 0,
             .text = "Image "+image_name+" modified",
@@ -314,6 +353,7 @@ std::function<bool(cli_result_t &)> cli_tool_t::start_modify(json11::Json cfg)
     if (!changer->fsync_interval)
         changer->fsync_interval = 128;
     changer->down_ok = cfg["down_ok"].bool_value();
+    changer->with_snapshots = cfg["with_snapshots"].bool_value();
     changer->new_owner = cfg["owner"];
     changer->new_owner_group = cfg["owner_group"];
     changer->new_reader_group = cfg["reader_group"];

@@ -62,13 +62,15 @@ static const char* help_text =
     "  --enc-key KEY     Change image encryption key to a specified key, Vault key or to an empty key.\n"
     "                    By default, the image retains its old key when taking a snapshot.\n"
     "\n"
-    "vitastor-cli modify <name> [--rename <new-name>] [--resize <size>] [--readonly | --readwrite] [-f|--force] [--down-ok]\n"
+    "vitastor-cli modify <name> [--rename <new-name> [--with-snapshots]] [--resize <size>] [--readonly | --readwrite] [-f|--force] [--down-ok]\n"
     "  Rename, resize image or change its readonly status. Images with children can't be made read-write.\n"
     "  If the new size is smaller than the old size, extra data will be purged.\n"
     "  You should resize file system in the image, if present, before shrinking it.\n"
     "  --deleted 1|0       Set/clear 'deleted image' flag (set automatically during unfinished deletes).\n"
     "  -f|--force          Proceed with shrinking or setting readwrite flag even if the image has children.\n"
     "  --down-ok           Proceed with shrinking even if some data will be left on unavailable OSDs.\n"
+    "  --with-snapshots    Also rename snapshots <name>@* to <new-name>@*, one by one after the image.\n"
+    "                      Refuse to rename if any <new-name>@* already exists.\n"
     "  --enc-key HEX       Change image encryption key (allowed only with --force).\n"
     "  --owner username    Change image owner.\n"
     "  --owner_group name  Change image owner group name.\n"
@@ -341,6 +343,7 @@ static json11::Json::object parse_args(int narg, const char *args[])
                 !strcmp(opt, "allow-data-loss") || !strcmp(opt, "allow_data_loss") ||
                 !strcmp(opt, "allow-up") || !strcmp(opt, "allow_up") ||
                 !strcmp(opt, "down-ok") || !strcmp(opt, "down_ok") ||
+                !strcmp(opt, "with-snapshots") || !strcmp(opt, "with_snapshots") ||
                 !strcmp(opt, "dry-run") || !strcmp(opt, "dry_run") ||
                 !strcmp(opt, "help") || !strcmp(opt, "all") ||
                 !strcmp(opt, "exact") || !strcmp(opt, "matching") || !strcmp(opt, "tree") ||

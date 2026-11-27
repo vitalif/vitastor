@@ -68,6 +68,7 @@ OLD=1 ./test_move_reappear.sh
 ./test_rm.sh
 
 ./test_modify_image_resize.sh
+./test_modify_image_rename.sh
 
 ./test_rm_degraded.sh
 ./test_describe.sh

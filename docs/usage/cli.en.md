@@ -165,7 +165,7 @@ See also about [how to export snapshots](qemu.en.md#exporting-snapshots).
 
 ## modify
 
-`vitastor-cli modify <name> [--rename <new-name>] [--resize <size>] [--readonly | --readwrite] [-f|--force] [--down-ok]`
+`vitastor-cli modify <name> [--rename <new-name> [--with-snapshots]] [--resize <size>] [--readonly | --readwrite] [-f|--force] [--down-ok]`
 
 Rename, resize image or change its readonly status. Images with children can't be made read-write.
 If the new size is smaller than the old size, extra data will be purged.
@@ -174,6 +174,8 @@ You should resize file system in the image, if present, before shrinking it.
 * `--deleted 1|0` - Set/clear 'deleted image' flag (set automatically during unfinished deletes).
 * `-f|--force` - Proceed with shrinking or setting readwrite flag even if the image has children.
 * `--down-ok` - Proceed with shrinking even if some data will be left on unavailable OSDs.
+* `--with-snapshots` - Also rename snapshots `<name>@*` to `<new-name>@*`, one by one after the image.
+  Refuse to rename if any `<new-name>@*` already exists.
 * `--enc-key HEX` - Change image encryption key (allowed only with `--force`).
 * `--owner USERNAME` - Change image owner.
 * `--owner-group NAME` - Change image owner group name.
