@@ -436,8 +436,10 @@ void http_co_t::send_request(const std::string & host, const std::string & reque
         resolve_and_connect();
     }
     // Do it _after_ state assignment because set_timer() can actually trigger
-    // other timers and requests (reenterability is our friend)
-    if (request_timeout > 0)
+    // other timers and requests (reenterability is our friend).
+    // Skip it if the request has already failed: its callback may have closed
+    // the client or started the next request, which armed its own timer
+    if (request_timeout > 0 && this->response_callback && timeout_id < 0)
     {
         timeout_id = tfd->set_timer(request_timeout, false, [this](int timer_id)
         {
