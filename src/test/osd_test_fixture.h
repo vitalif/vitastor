@@ -116,7 +116,9 @@ struct osd_test_fixture_t
 
     osd_test_fixture_t()
     {
-        tfd = new timerfd_manager_t([](int, bool, std::function<void(int, int)>) {});
+        // Created without a handler: no timerfd, timers fire on tick() (pump)
+        tfd = new timerfd_manager_t(NULL);
+        tfd->set_fd_handler = [](int, bool, std::function<void(int, int)>) {};
         ringloop = new ring_loop_mock_t(RINGLOOP_DEFAULT_SIZE, [](io_uring_sqe *) {});
         st_cli = new etcd_state_client_mock_t(etcd_store);
     }
@@ -269,7 +271,8 @@ struct osd_test_fixture_t
     // Complete every outstanding peering LIST op (local BS_OP_LIST + peer
     // OSD_OP_SEC_LIST) with "no objects" so PGs transition to PG_ACTIVE
     // without us having to invent object lists.
-    void complete_peering_empty()
+    // drive=false leaves the calcs to the caller's ring loop passes
+    void complete_peering_empty(bool drive = true)
     {
         for (auto it = bs->queued.begin(); it != bs->queued.end(); )
         {
@@ -305,8 +308,8 @@ struct osd_test_fixture_t
             }
         }
         // Drive handle_peers so PGs see lists_done and finalize calc_object_states.
-        ringloop->wakeup();
-        ringloop->loop();
+        if (drive)
+            pump();
     }
 
     // Inline list response builder. `objects` are pairs (oid, version);
@@ -434,6 +437,12 @@ struct osd_test_fixture_t
     {
         ringloop->wakeup();
         ringloop->loop();
+        // handle_peers runs one PG calc, then waits for a 1 ms timer
+        while (osd && osd->peering_yield_timer_id >= 0)
+        {
+            tfd->tick((timespec){ .tv_sec = 0, .tv_nsec = 1000000 });
+            ringloop->loop();
+        }
     }
 
     // Submit an op to the OSD's primary state machine. Wrapper because

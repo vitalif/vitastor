@@ -213,6 +213,8 @@ class osd_t
     uint64_t misplaced_objects = 0, degraded_objects = 0, incomplete_objects = 0, inconsistent_objects = 0, corrupted_objects = 0;
     uint64_t tombstone_objects = 0;
     int peering_state = 0;
+    // Armed after a PG calc; the next calc waits for it
+    int peering_yield_timer_id = -1;
     std::map<object_id, osd_recovery_op_t> recovery_ops;
     // OSD-owned in-flight ops (flush batches, peering LIST subops): their only
     // owners are completion callbacks, so the destructor needs a handle on them

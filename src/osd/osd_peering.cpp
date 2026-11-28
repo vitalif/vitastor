@@ -12,7 +12,7 @@
 // Peering loop
 void osd_t::handle_peers()
 {
-    if (peering_state & OSD_PEERING_PGS)
+    if ((peering_state & OSD_PEERING_PGS) && peering_yield_timer_id < 0)
     {
         bool still = false;
         for (auto & p: pgs)
@@ -21,7 +21,13 @@ void osd_t::handle_peers()
             {
                 if (continue_pg_peering(p.second))
                 {
-                    ringloop->wakeup();
+                    // Not wakeup(): it runs the next calc in the same ring loop pass, before
+                    // any completion is read, and back-to-back calcs of large PGs starve pings
+                    peering_yield_timer_id = tfd->set_timer(1, false, [this](int)
+                    {
+                        peering_yield_timer_id = -1;
+                        ringloop->wakeup();
+                    });
                     return;
                 }
                 else
