@@ -178,6 +178,52 @@
   info_ru: |
     Использовать старый генератор комбинаций PG, не поддерживающий [level_placement](pool.ru.md#level_placement)
     и [raw_placement](pool.ru.md#raw_placement) для пулов, которые не используют данные функции.
+- name: sticky_primaries
+  type: bool
+  default: false
+  info: |
+    Keep the primary OSD of each PG while it is alive and still one of the PG's
+    primary candidates, and give a PG that needs a new primary (because its
+    primary failed or left the PG) to the candidate which is primary for the
+    fewest PGs of all pools.
+
+    By default primaries are picked by PG number and move back as soon as their
+    OSD returns. Every such move restarts the PG on both OSDs, and picking by PG
+    number may leave some OSDs primary for several times more PGs than others.
+    With this option, primaries are spread more evenly and only move when they
+    have to, or when the cluster is calm: see [primary_rebalance_time](#primary_rebalance_time).
+  info_ru: |
+    Сохранять первичный OSD каждой PG, пока он жив и остаётся одним из
+    кандидатов в первичные OSD этой PG, а PG, которой нужен новый первичный OSD
+    (потому что прежний отказал или вышел из PG), отдавать тому кандидату, который
+    является первичным для наименьшего числа PG всех пулов.
+
+    По умолчанию первичные OSD выбираются по номеру PG и возвращаются обратно, как
+    только их OSD снова включается. Каждый такой перенос перезапускает PG на обоих
+    OSD, а выбор по номеру PG может сделать часть OSD первичными для в несколько
+    раз большего числа PG, чем другие. С этой опцией первичные OSD распределяются
+    равномернее и переносятся только тогда, когда это необходимо, или когда в
+    кластере всё спокойно: см. [primary_rebalance_time](#primary_rebalance_time).
+- name: primary_rebalance_time
+  type: sec
+  default: 300
+  info: |
+    With [sticky_primaries](#sticky_primaries), the monitor evens out primary
+    OSDs once all PGs have stayed clean and no OSD went up or down for this
+    number of seconds: a live primary moves to another candidate of its PG when
+    it is primary for at least 2 PGs more than that candidate. Each such move
+    restarts the PG on both OSDs, so it is only done in a calm cluster, and one
+    pass gives each OSD at most one new primary: the next pass waits until the
+    cluster is calm again. 0 disables it.
+  info_ru: |
+    При включённой [sticky_primaries](#sticky_primaries) монитор выравнивает
+    первичные OSD, когда все PG остаются чистыми и ни один OSD не включался и не
+    отключался в течение этого числа секунд: живой первичный OSD переносится на
+    другого кандидата своей PG, если он первичный хотя бы на 2 PG больше, чем этот
+    кандидат. Каждый такой перенос перезапускает PG на обоих OSD, поэтому он
+    делается только в спокойном кластере, и за один проход каждый OSD получает
+    не больше одной новой первичной PG: следующий проход ждёт, пока кластер снова
+    успокоится. 0 отключает выравнивание.
 - name: osd_backfillfull_ratio
   type: float
   default: 0.99

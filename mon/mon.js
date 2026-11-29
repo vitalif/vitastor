@@ -16,7 +16,7 @@ const stableStringify = require('./stable-stringify.js');
 const { scale_pg_history } = require('./pg_utils.js');
 const { get_osd_tree } = require('./osd_tree.js');
 const { b64, de64, local_ips } = require('./utils.js');
-const { recheck_primary, save_new_pgs_txn, generate_pool_pgs } = require('./pg_gen.js');
+const { recheck_primary, save_new_pgs_txn, generate_pool_pgs, count_primaries } = require('./pg_gen.js');
 
 class Mon
 {
@@ -130,6 +130,8 @@ class Mon
         await this.load_config();
         await this.get_lease();
         await this.etcd.become_master();
+        // A standby saw no changes: the primary rebalance waits from the takeover
+        this.last_unclean_time = Date.now();
         await this.load_cluster_state();
         await this.etcd.start_watcher(this.config.etcd_mon_retries);
         this.watcher_active = true;
@@ -144,6 +146,8 @@ class Mon
             }
         }
         await this.recheck_pgs();
+        // Arms the primary rebalance timer when this monitor takes over a clean cluster
+        await this.save_last_clean();
         this.schedule_update_stats();
     }
 
@@ -199,6 +203,9 @@ class Mon
         {
             this.config.osd_out_time = 600; // 10 minutes by default
         }
+        // With sticky_primaries, primaries are evened out after this number of seconds without changes
+        this.config.primary_rebalance_time = this.config.primary_rebalance_time == null
+            ? 300 : (Number(this.config.primary_rebalance_time) || 0);
     }
 
     on_message(msg)
@@ -217,6 +224,7 @@ class Mon
             {
                 stats_changed = true;
                 changed = true;
+                this.last_unclean_time = Date.now();
             }
             else if (key.substr(0, 11) == '/osd/stats/' || key.substr(0, 9) == '/pgstats/' || key.substr(0, 16) == '/osd/inodestats/')
             {
@@ -275,6 +283,38 @@ class Mon
         }
     }
 
+    // With sticky_primaries, even out primaries when all PGs stay clean and no OSD goes up or down
+    // for primary_rebalance_time
+    schedule_primary_rebalance()
+    {
+        if (this.stopped || this.primary_rebalance_timer || !this.all_pgs_clean || !this.config.sticky_primaries ||
+            !(this.config.primary_rebalance_time > 0))
+        {
+            return;
+        }
+        const wait = this.last_unclean_time + this.config.primary_rebalance_time*1000 - Date.now();
+        this.primary_rebalance_timer = setTimeout(() =>
+        {
+            this.primary_rebalance_timer = null;
+            if (this.primary_rebalance_calm())
+            {
+                this.primary_rebalance_due = true;
+                this.schedule_recheck();
+            }
+            else
+            {
+                this.schedule_primary_rebalance();
+            }
+        }, wait > 0 ? wait : 0);
+    }
+
+    // Checked again when the pass runs: an OSD may go down or the option be set to 0 after the timer fires
+    primary_rebalance_calm()
+    {
+        return this.all_pgs_clean && this.config.primary_rebalance_time > 0 &&
+            Date.now() >= this.last_unclean_time + this.config.primary_rebalance_time*1000;
+    }
+
     async save_last_clean()
     {
         if (this.save_last_clean_running)
@@ -285,6 +325,7 @@ class Mon
         this.save_last_clean_running = true;
         // last_clean_pgs is used to avoid extra data move when observing a series of changes in the cluster
         const new_clean_pgs = { items: {} };
+        let all_clean = true;
         // eslint-disable-next-line indent
     next_pool:
         for (const pool_id in this.state.config.pools)
@@ -302,18 +343,25 @@ class Mon
                     !(this.state.pg.state[pool_id][pg_num].state instanceof Array))
                 {
                     // Unclean
+                    all_clean = false;
                     continue next_pool;
                 }
                 let st = this.state.pg.state[pool_id][pg_num].state.join(',');
                 if (st != 'active' && st != 'active,left_on_dead' && st != 'left_on_dead,active')
                 {
                     // Unclean
+                    all_clean = false;
                     continue next_pool;
                 }
             }
             new_clean_pgs.items[pool_id] = this.state.pg.config.items[pool_id];
         }
         this.state.history.last_clean_pgs = new_clean_pgs;
+        this.all_pgs_clean = all_clean;
+        if (all_clean)
+            this.schedule_primary_rebalance();
+        else
+            this.last_unclean_time = Date.now();
         await this.etcd.etcd_call('/kv/txn', {
             success: [ { requestPut: {
                 key: b64(this.config.etcd_prefix+'/history/last_clean_pgs'),
@@ -372,6 +420,11 @@ class Mon
         {
             clearTimeout(this.save_last_clean_timer);
             this.save_last_clean_timer = null;
+        }
+        if (this.primary_rebalance_timer)
+        {
+            clearTimeout(this.primary_rebalance_timer);
+            this.primary_rebalance_timer = null;
         }
         if (this.next_recheck_timer)
         {
@@ -513,6 +566,13 @@ class Mon
             return;
         }
         this.recheck_pgs_active = true;
+        const rebalance_primaries = this.primary_rebalance_due && this.primary_rebalance_calm();
+        if (this.primary_rebalance_due && !rebalance_primaries)
+            this.schedule_primary_rebalance();
+        this.primary_rebalance_due = false;
+        // The next pass waits again, also before the moved PGs report their state
+        if (rebalance_primaries)
+            this.last_unclean_time = Date.now();
         // Take configuration and state, check it against the stored configuration hash
         // Recalculate PGs and save them to etcd if the configuration is changed
         // FIXME: Do not change anything if the distribution is good and random enough and no PGs are degraded
@@ -525,6 +585,8 @@ class Mon
         const tree_hash = sha1hex(stableStringify(tree_cfg));
         if (this.state.pg.config.hash != tree_hash)
         {
+            if (rebalance_primaries)
+                this.schedule_primary_rebalance();
             // Something has changed
             console.log('Pool configuration or OSD tree changed, re-optimizing');
             // First re-optimize PGs, but don't look at history yet
@@ -564,7 +626,7 @@ class Mon
         else
         {
             // Nothing changed, but we still want to recheck the distribution of primaries
-            let new_pg_config = recheck_primary(this.state, this.config, up_osds, osd_tree);
+            let new_pg_config = recheck_primary(this.state, this.config, up_osds, osd_tree, rebalance_primaries);
             if (new_pg_config)
             {
                 const ok = await this.save_pg_config(new_pg_config);
@@ -573,6 +635,7 @@ class Mon
                 else
                 {
                     console.log('Someone changed PG configuration while we also tried to change it. Retrying in '+this.config.mon_change_timeout+' ms');
+                    this.primary_rebalance_due = this.primary_rebalance_due || rebalance_primaries;
                     this.schedule_recheck();
                 }
             }
@@ -613,6 +676,7 @@ class Mon
             }
         }
         const new_pg_config = JSON.parse(JSON.stringify(this.state.pg.config));
+        const primary_counts = this.config.sticky_primaries ? count_primaries(new_pg_config) : null;
         for (const pool_id in (new_pg_config||{}).items||{})
         {
             if (!this.state.config.pools[pool_id])
@@ -627,7 +691,7 @@ class Mon
                     key: b64(this.config.etcd_prefix+'/pool/stats/'+pool_id),
                 } });
                 save_new_pgs_txn(new_pg_config, etcd_request, this.state, this.config.etcd_prefix,
-                    this.etcd_watch_revision, pool_id, up_osds, osd_tree, prev_pgs, [], []);
+                    this.etcd_watch_revision, pool_id, up_osds, osd_tree, prev_pgs, [], [], primary_counts);
             }
         }
         for (const pool_res of results)
@@ -670,7 +734,7 @@ class Mon
                 value: b64(JSON.stringify(stats)),
             } });
             save_new_pgs_txn(new_pg_config, etcd_request, this.state, this.config.etcd_prefix,
-                this.etcd_watch_revision, pool_id, up_osds, osd_tree, real_prev_pgs, pool_res.pgs, pg_history);
+                this.etcd_watch_revision, pool_id, up_osds, osd_tree, real_prev_pgs, pool_res.pgs, pg_history, primary_counts);
         }
         new_pg_config.hash = tree_hash;
         const { backfillfull_pools, backfillfull_osds } = sum_object_counts(

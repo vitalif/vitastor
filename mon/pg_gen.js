@@ -10,7 +10,9 @@ const { scale_pg_count } = require('./pg_utils.js');
 const { make_hier_tree, filter_osds_by_root_node,
     filter_osds_by_tags, filter_osds_by_block_layout, get_affinity_osds } = require('./osd_tree.js');
 
-function pick_primary(pool_id, pg_num, pool_config, osd_set, up_osds, aff_osds)
+// cur_primary and counts ({ osd_num: primaries } over all pools) are only passed with sticky_primaries
+// gained ({ osd_num: true } of OSDs given a primary in this pass) is only passed when the cluster is calm
+function pick_primary(pool_id, pg_num, pool_config, osd_set, up_osds, aff_osds, cur_primary = 0, counts = null, gained = null)
 {
     let alive_set;
     if (pool_config.scheme === 'replicated')
@@ -38,12 +40,55 @@ function pick_primary(pool_id, pg_num, pool_config, osd_set, up_osds, aff_osds)
     {
         return 0;
     }
-    return alive_set[pg_num % alive_set.length];
+    if (!counts)
+    {
+        return alive_set[pg_num % alive_set.length];
+    }
+    // The candidate with the fewest primaries, ties by PG number
+    let best = 0;
+    for (let i = 0; i < alive_set.length; i++)
+    {
+        const osd_num = alive_set[(pg_num + i) % alive_set.length];
+        if (!best || (counts[osd_num]||0) < (counts[best]||0))
+        {
+            best = osd_num;
+        }
+    }
+    // Moving a primary restarts the PG on both OSDs: keep a live one while it is a candidate, unless the cluster
+    // is calm and it has at least 2 primaries more than the best one, which gets at most one new PG per pass
+    if (alive_set.includes(cur_primary) && (!gained || gained[best] || (counts[cur_primary]||0) <= (counts[best]||0)+1))
+    {
+        return cur_primary;
+    }
+    return best;
 }
 
-function recheck_primary(state, global_config, up_osds, osd_tree)
+function count_primaries(pg_config)
+{
+    const counts = {};
+    for (const pool_id in (pg_config||{}).items||{})
+    {
+        for (const pg_num in pg_config.items[pool_id])
+        {
+            move_primary(counts, 0, pg_config.items[pool_id][pg_num].primary);
+        }
+    }
+    return counts;
+}
+
+function move_primary(counts, from, to)
+{
+    if (counts && from)
+        counts[from]--;
+    if (counts && to)
+        counts[to] = (counts[to]||0) + 1;
+}
+
+function recheck_primary(state, global_config, up_osds, osd_tree, rebalance = false)
 {
     let new_pg_config;
+    const counts = global_config.sticky_primaries ? count_primaries(state.pg.config) : null;
+    const gained = counts && rebalance ? {} : null;
     for (const pool_id in state.config.pools)
     {
         const pool_cfg = state.config.pools[pool_id];
@@ -62,9 +107,13 @@ function recheck_primary(state, global_config, up_osds, osd_tree)
             const pg_cfg = state.pg.config.items[pool_id][pg_num];
             if (pg_cfg)
             {
-                const new_primary = pick_primary(pool_id, pg_num, state.config.pools[pool_id], pg_cfg.osd_set, up_osds, aff_osds);
+                const new_primary = pick_primary(pool_id, pg_num, state.config.pools[pool_id], pg_cfg.osd_set,
+                    up_osds, aff_osds, pg_cfg.primary, counts, gained);
                 if (pg_cfg.primary != new_primary)
                 {
+                    move_primary(counts, pg_cfg.primary, new_primary);
+                    if (gained)
+                        gained[new_primary] = true;
                     if (!new_pg_config)
                     {
                         new_pg_config = JSON.parse(JSON.stringify(state.pg.config));
@@ -94,17 +143,28 @@ function recheck_primary(state, global_config, up_osds, osd_tree)
     return new_pg_config;
 }
 
-function save_new_pgs_txn(save_to, request, state, etcd_prefix, etcd_watch_revision, pool_id, up_osds, osd_tree, prev_pgs, new_pgs, pg_history)
+// counts: from count_primaries() with sticky_primaries, shared by the calls for all pools of one change
+function save_new_pgs_txn(save_to, request, state, etcd_prefix, etcd_watch_revision, pool_id, up_osds, osd_tree, prev_pgs, new_pgs, pg_history, counts = null)
 {
     const aff_osds = get_affinity_osds(state.config.pools[pool_id] || {}, up_osds, osd_tree);
     const pg_items = {};
+    const old_pgs = counts && (state.pg.config.items||{})[pool_id] || {};
+    // PG numbers keep their meaning only while the PG count is the same
+    const same_count = prev_pgs.length == new_pgs.length;
+    if (!same_count)
+    {
+        for (const pg in old_pgs)
+            move_primary(counts, old_pgs[pg].primary, 0);
+    }
     new_pgs.map((osd_set, i) =>
     {
         osd_set = osd_set.map(osd_num => osd_num === LPOptimizer.NO_OSD ? 0 : osd_num);
+        const cur_primary = same_count && (old_pgs[i+1]||{}).primary || 0;
         pg_items[i+1] = {
             osd_set,
-            primary: pick_primary(pool_id, i+1, state.config.pools[pool_id], osd_set, up_osds, aff_osds),
+            primary: pick_primary(pool_id, i+1, state.config.pools[pool_id], osd_set, up_osds, aff_osds, cur_primary, counts),
         };
+        move_primary(counts, cur_primary, pg_items[i+1].primary);
         if (prev_pgs[i] && prev_pgs[i].join(' ') != osd_set.join(' ') &&
             prev_pgs[i].filter(osd_num => osd_num).length > 0)
         {
@@ -266,6 +326,7 @@ function b64(str)
 }
 
 module.exports = {
+    count_primaries,
     recheck_primary,
     save_new_pgs_txn,
     generate_pool_pgs,
