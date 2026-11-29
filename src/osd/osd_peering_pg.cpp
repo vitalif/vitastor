@@ -28,6 +28,81 @@ inline bool operator < (const obj_ver_role & a, const obj_ver_role & b)
     );
 }
 
+// A sorted run of one OSD's object list
+struct obj_ver_run_t
+{
+    obj_ver_id *cur, *end;
+    osd_num_t osd_num;
+    bool is_stable, is_tomb;
+
+    obj_ver_role head() const
+    {
+        return { .oid = cur->oid, .version = cur->version, .osd_num = osd_num, .is_stable = is_stable, .is_tomb = is_tomb };
+    }
+};
+
+// Merges object lists in the walk order: copying and sorting millions of versions takes seconds
+struct obj_ver_merge_t
+{
+    std::vector<obj_ver_run_t> runs;
+    std::vector<obj_ver_run_t*> heap;
+
+    static bool run_after(const obj_ver_run_t *a, const obj_ver_run_t *b)
+    {
+        return b->head() < a->head();
+    }
+
+    void add(osd_num_t osd_num, obj_ver_id *buf, uint64_t n, bool is_stable, bool is_tomb)
+    {
+        // Same OSD in a run, so osd_num doesn't take part in the order
+        auto less = [](const obj_ver_id & a, const obj_ver_id & b)
+        {
+            return (obj_ver_role){ .oid = a.oid, .version = a.version } < (obj_ver_role){ .oid = b.oid, .version = b.version };
+        };
+        size_t first = runs.size();
+        uint64_t start = 0;
+        for (uint64_t i = 1; i <= n; i++)
+        {
+            if (i == n || less(buf[i], buf[i-1]))
+            {
+                if (runs.size()-first >= 16)
+                {
+                    // Not a few sorted runs (the new store lists objects unordered): sort it
+                    runs.resize(first);
+                    std::sort(buf, buf+n, less);
+                    runs.push_back({ .cur = buf, .end = buf+n, .osd_num = osd_num, .is_stable = is_stable, .is_tomb = is_tomb });
+                    return;
+                }
+                runs.push_back({ .cur = buf+start, .end = buf+i, .osd_num = osd_num, .is_stable = is_stable, .is_tomb = is_tomb });
+                start = i;
+            }
+        }
+    }
+
+    void start()
+    {
+        heap.clear();
+        for (auto & run: runs)
+            heap.push_back(&run);
+        std::make_heap(heap.begin(), heap.end(), run_after);
+    }
+
+    bool next(obj_ver_role & ov)
+    {
+        if (!heap.size())
+            return false;
+        std::pop_heap(heap.begin(), heap.end(), run_after);
+        auto run = heap.back();
+        ov = run->head();
+        run->cur++;
+        if (run->cur < run->end)
+            std::push_heap(heap.begin(), heap.end(), run_after);
+        else
+            heap.pop_back();
+        return true;
+    }
+};
+
 struct obj_piece_ver_t
 {
     uint64_t max_ver = 0;
@@ -39,6 +114,8 @@ struct pg_obj_state_check_t
 {
     pg_t *pg;
     bool replicated = false;
+    obj_ver_merge_t merge;
+    // Versions of the current object
     std::vector<obj_ver_role> list;
     int list_pos;
     int obj_start = 0, obj_end = 0, ver_start = 0, ver_end = 0;
@@ -53,6 +130,7 @@ struct pg_obj_state_check_t
     int log_level;
 
     void walk();
+    void check_object();
     void start_object();
     void handle_version();
     void finish_object();
@@ -63,22 +141,20 @@ void pg_obj_state_check_t::walk()
     pg->clean_count = 0;
     pg->total_count = 0;
     pg->state = 0;
-    for (list_pos = 0; list_pos < list.size(); list_pos++)
+    obj_ver_role ov;
+    merge.start();
+    while (merge.next(ov))
     {
-        if (oid.inode != list[list_pos].oid.inode ||
-            oid.stripe != (list[list_pos].oid.stripe & ~STRIPE_MASK))
+        if (list.size() && (list[0].oid.inode != ov.oid.inode ||
+            (list[0].oid.stripe & ~STRIPE_MASK) != (ov.oid.stripe & ~STRIPE_MASK)))
         {
-            if (oid.inode != 0)
-            {
-                finish_object();
-            }
-            start_object();
+            check_object();
         }
-        handle_version();
+        list.push_back(ov);
     }
-    if (oid.inode != 0)
+    if (list.size())
     {
-        finish_object();
+        check_object();
     }
     if (pg->state & PG_HAS_INVALID)
     {
@@ -97,6 +173,18 @@ void pg_obj_state_check_t::walk()
     {
         pg->state |= PG_LEFT_ON_DEAD;
     }
+}
+
+void pg_obj_state_check_t::check_object()
+{
+    list_pos = 0;
+    start_object();
+    for (; list_pos < list.size(); list_pos++)
+    {
+        handle_version();
+    }
+    finish_object();
+    list.clear();
 }
 
 void pg_obj_state_check_t::start_object()
@@ -492,7 +580,6 @@ retry:
 // FIXME: Write at least some tests for this function
 void pg_t::calc_object_states(int log_level)
 {
-    // Copy all object lists into one array
     pg_obj_state_check_t st;
     st.log_level = log_level;
     st.pg = this;
@@ -502,37 +589,32 @@ void pg_t::calc_object_states(int log_level)
     // Bumped epochs are reported to etcd before any write with a higher version starts,
     // so a recreated object can never allocate versions below its own history
     epoch = reported_epoch;
-    for (auto it: ps->list_results)
+    for (auto & it: ps->list_results)
     {
-        auto nstab = it.second.stable_count;
-        auto ntomb = it.second.tombstone_count;
         auto n = it.second.total_count;
-        auto osd_num = it.first;
-        uint64_t start = st.list.size();
-        st.list.resize(start + n);
-        obj_ver_id *ov = it.second.buf;
-        for (uint64_t i = 0; i < n; i++, ov++)
+        auto nstab = std::min(it.second.stable_count, n);
+        auto ntomb = std::min(it.second.tombstone_count, n-nstab);
+        obj_ver_id *buf = it.second.buf;
+        for (uint64_t i = 0; i < n; i++)
         {
-            if ((ov->version >> (64-PG_EPOCH_BITS)) > epoch)
+            if ((buf[i].version >> (64-PG_EPOCH_BITS)) > epoch)
             {
-                epoch = (ov->version >> (64-PG_EPOCH_BITS));
+                epoch = (buf[i].version >> (64-PG_EPOCH_BITS));
             }
-            st.list[start+i] = {
-                .oid = ov->oid,
-                .version = ov->version,
-                .osd_num = osd_num,
-                .is_stable = i < nstab || i >= n - ntomb,
-                .is_tomb = ntomb > 0 && i >= n - ntomb,
-            };
         }
+        // LIST returns [stable][unstable][tombstones]
+        st.merge.add(it.first, buf, nstab, true, false);
+        st.merge.add(it.first, buf+nstab, n-nstab-ntomb, false, false);
+        st.merge.add(it.first, buf+n-ntomb, ntomb, true, true);
+    }
+    // Walk over merged lists and check object states
+    st.walk();
+    for (auto & it: ps->list_results)
+    {
         free(it.second.buf);
         it.second.buf = NULL;
     }
     ps->list_results.clear();
-    // Sort
-    std::sort(st.list.begin(), st.list.end());
-    // Walk over it and check object states
-    st.walk();
     if (this->state != PG_ACTIVE)
     {
         assert(epoch != (((uint64_t)1 << PG_EPOCH_BITS)-1));
