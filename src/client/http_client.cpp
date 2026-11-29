@@ -582,7 +582,8 @@ void http_co_t::start_ws_connection()
 {
     stackin();
     resolve_and_connect();
-    if (request_timeout > 0)
+    // As in send_request(): skip it if the connection has already failed
+    if (request_timeout > 0 && response_callback && timeout_id < 0)
     {
         timeout_id = tfd->set_timer(request_timeout, false, [this](int timer_id)
         {
