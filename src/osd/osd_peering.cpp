@@ -21,13 +21,6 @@ void osd_t::handle_peers()
             {
                 if (continue_pg_peering(p.second))
                 {
-                    // Not wakeup(): it runs the next calc in the same ring loop pass, before
-                    // any completion is read, and back-to-back calcs of large PGs starve pings
-                    peering_yield_timer_id = tfd->set_timer(1, false, [this](int)
-                    {
-                        peering_yield_timer_id = -1;
-                        ringloop->wakeup();
-                    });
                     return;
                 }
                 else
@@ -361,10 +354,18 @@ bool osd_t::continue_pg_peering(pg_t & pg)
             submit_list_subop(peer_osd, pg.peering_state);
         }
     }
-    if (pg.peering_state->lists_done)
+    // continue_pg() gets here too, and a re-peer keeps the lists of the peers that stay
+    if (pg.peering_state->lists_done && peering_yield_timer_id < 0)
     {
         auto history_size = pg.target_history.size();
         pg.calc_object_states(log_level);
+        // Not wakeup(): it runs the next calc in the same ring loop pass, before
+        // any completion is read, and back-to-back calcs of large PGs starve pings
+        peering_yield_timer_id = tfd->set_timer(1, false, [this](int)
+        {
+            peering_yield_timer_id = -1;
+            ringloop->wakeup();
+        });
         // Two-phase delete needs tombstone support in stores of all PG members
         pg.enable_tombstones = (pg.state & PG_ACTIVE) && bs->supports_tombstones();
         if (pg.enable_tombstones)
