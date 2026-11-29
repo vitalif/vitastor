@@ -358,6 +358,9 @@ bool osd_t::continue_pg_peering(pg_t & pg)
     if (pg.peering_state->lists_done && peering_yield_timer_id < 0)
     {
         auto history_size = pg.target_history.size();
+        // The calc blocks the loop, and continue_pg() runs it from a completion: send the queued replies first
+        msgr.send_replies();
+        ringloop->submit();
         pg.calc_object_states(log_level);
         // Not wakeup(): it runs the next calc in the same ring loop pass, before
         // any completion is read, and back-to-back calcs of large PGs starve pings

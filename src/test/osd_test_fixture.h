@@ -113,13 +113,19 @@ struct osd_test_fixture_t
     capturing_bs_t *bs = nullptr;
     // Simulated peers advertise tombstone support unless tests disable it
     bool peer_tombstones = true;
+    // Sees every SQE submitted to the mock ring
+    std::function<void(io_uring_sqe *)> on_submit;
 
     osd_test_fixture_t()
     {
         // Created without a handler: no timerfd, timers fire on tick() (pump)
         tfd = new timerfd_manager_t(NULL);
         tfd->set_fd_handler = [](int, bool, std::function<void(int, int)>) {};
-        ringloop = new ring_loop_mock_t(RINGLOOP_DEFAULT_SIZE, [](io_uring_sqe *) {});
+        ringloop = new ring_loop_mock_t(RINGLOOP_DEFAULT_SIZE, [this](io_uring_sqe *sqe)
+        {
+            if (on_submit)
+                on_submit(sqe);
+        });
         st_cli = new etcd_state_client_mock_t(etcd_store);
     }
 

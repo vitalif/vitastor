@@ -2583,6 +2583,79 @@ void test_peering_yields_between_pgs()
     printf("test_peering_yields_between_pgs passed\n");
 }
 
+extern std::function<void()> mock_send_replies_hook;
+
+// A reply queued in the pass where the yield timer fires must reach the ring before the next
+// calc starts: otherwise a ping answered in that pass waits for that calc too
+void test_peering_sends_replies_before_calc()
+{
+    printf("test_peering_sends_replies_before_calc\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(1, 2, 1, 2, { { 1, 2 }, { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.connect_peer(2);
+    f.complete_peering_empty(false);
+
+    f.ringloop->wakeup();
+    f.ringloop->loop();
+    assert((f.pg(1, 1).state == PG_PEERING) != (f.pg(1, 2).state == PG_PEERING));
+    pg_t *first = f.pg(1, 1).state == PG_PEERING ? &f.pg(1, 2) : &f.pg(1, 1);
+    pg_t *second = first == &f.pg(1, 1) ? &f.pg(1, 2) : &f.pg(1, 1);
+
+    // Like the real messenger, the first send_replies() of the pass puts the queued replies
+    // into a send SQE
+    pg_t *calc_pg = second;
+    bool queued = false, sent_before_calc = false;
+    auto queue_reply = [&]()
+    {
+        if (queued)
+            return;
+        queued = true;
+        io_uring_sqe *sqe = f.ringloop->get_sqe();
+        io_uring_prep_nop(sqe);
+        ((ring_data_t*)sqe->user_data)->callback = [](ring_data_t *) {};
+    };
+    auto check_submit = [&](io_uring_sqe *sqe)
+    {
+        if (calc_pg->state == PG_PEERING)
+            sent_before_calc = true;
+        f.ringloop->mark_completed((ring_data_t*)sqe->user_data);
+    };
+
+    // A re-peer keeps the lists of the peers that stay, so continue_pg() calculates the
+    // waiting PG at once, outside handle_peers()
+    f.tfd->tick((timespec){ .tv_sec = 0, .tv_nsec = 1000000 });
+    mock_send_replies_hook = queue_reply;
+    f.on_submit = check_submit;
+    f.repeer_pgs(2);
+    mock_send_replies_hook = NULL;
+    f.on_submit = NULL;
+    assert(sent_before_calc);
+    assert(second->state == PG_ACTIVE);
+
+    // handle_peers() calculates the other PG when its lists arrive
+    f.complete_peering_empty(false);
+    calc_pg = first;
+    queued = sent_before_calc = false;
+    mock_send_replies_hook = queue_reply;
+    f.on_submit = check_submit;
+    f.tfd->tick((timespec){ .tv_sec = 0, .tv_nsec = 1000000 });
+    f.ringloop->loop();
+    mock_send_replies_hook = NULL;
+    f.on_submit = NULL;
+    assert(sent_before_calc);
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+    assert(f.pg(1, 2).state == PG_ACTIVE);
+    printf("test_peering_sends_replies_before_calc passed\n");
+}
+
 // Invariant (3) via stop_pg
 void test_pg_stop_drops_dirty_client()
 {
@@ -5662,5 +5735,6 @@ int main(int narg, char *args[])
     test_tombstone_forget_counters();
     test_peering_yields_after_repeer();
     test_peering_yields_between_pgs();
+    test_peering_sends_replies_before_calc();
     return 0;
 }

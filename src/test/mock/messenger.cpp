@@ -57,8 +57,13 @@ void osd_messenger_t::read_requests()
 {
 }
 
+// Set by osd_test: runs where the real messenger puts the queued replies into send SQEs
+std::function<void()> mock_send_replies_hook;
+
 void osd_messenger_t::send_replies()
 {
+    if (mock_send_replies_hook)
+        mock_send_replies_hook();
 }
 
 json11::Json::object osd_messenger_t::read_config(const json11::Json & config)
