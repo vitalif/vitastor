@@ -1131,7 +1131,7 @@ static int coroutine_fn vitastor_co_preadv(BlockDriverState *bs,
         qemu_coroutine_yield();
     }
 
-    return task.ret;
+    return task.ret == bytes ? 0 : (task.ret < 0 ? task.ret : -EIO);
 }
 
 static int coroutine_fn vitastor_co_pwritev(BlockDriverState *bs,
@@ -1167,7 +1167,7 @@ static int coroutine_fn vitastor_co_pwritev(BlockDriverState *bs,
         qemu_coroutine_yield();
     }
 
-    return task.ret;
+    return task.ret == bytes ? 0 : (task.ret < 0 ? task.ret : -EIO);
 }
 
 #if defined VITASTOR_C_API_VERSION && VITASTOR_C_API_VERSION >= 1
