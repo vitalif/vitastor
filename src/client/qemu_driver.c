@@ -613,6 +613,16 @@ static void check_config(VitastorClient *client)
         }
         done += r;
     }
+    if (done == bufsize)
+    {
+        data = (char*)realloc(data, ++bufsize);
+        if (!data)
+        {
+            fprintf(stderr, "vitastor: memory allocation failed\n");
+            goto end_free;
+        }
+    }
+    data[done] = 0;
     obj = qobject_from_json(data
 #if QEMU_VERSION_MAJOR == 2 && QEMU_VERSION_MINOR >= 9 || QEMU_VERSION_MAJOR >= 3
         , NULL
