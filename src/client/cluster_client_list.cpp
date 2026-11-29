@@ -226,6 +226,12 @@ void cluster_client_t::retry_start_pg_listing(inode_list_pg_t *pg)
         pg->objects.clear();
         finish_list_pg(pg, false);
     }
+    else
+    {
+        // Ensure that the retry timer is set: it may have fired for another PG
+        set_list_retry_timeout(pg->wait_until.tv_sec*1000 - tv.tv_sec*1000 +
+            (pg->wait_until.tv_nsec - tv.tv_nsec)/1000000, pg->wait_until);
+    }
 }
 
 void cluster_client_t::set_list_retry_timeout(int ms, timespec new_time)
