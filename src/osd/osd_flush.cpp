@@ -56,12 +56,8 @@ void osd_t::submit_pg_flush_ops(pg_t & pg)
     if (pg.epoch > pg.reported_epoch)
     {
         // Flushes wait until the history with the holders of their versions is reported
-        if (pg.epoch > pg.reporting_epoch)
-        {
-            this->pg_state_dirty.insert({ .pool_id = pg.pool_id, .pg_num = pg.pg_num });
-            pg.history_changed = true;
-            report_pg_states();
-        }
+        // Report it like a write does, with the current OSD set: the first write of this epoch won't
+        report_epoch(pg);
         return;
     }
     submit_flush_batch(pg);
