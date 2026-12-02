@@ -42,6 +42,9 @@ int blockstore_impl_t::dequeue_rollback(blockstore_op_t *op)
                 }
                 else if (IS_STABLE(dirty_it->second.state))
                 {
+                    // LIST shows a stable delete as no version, so stop at it like mark_rolled_back() does
+                    if (IS_DELETE(dirty_it->second.state))
+                        break;
                     // Can't jump back over a stable version
                     return -EBUSY;
                 }
