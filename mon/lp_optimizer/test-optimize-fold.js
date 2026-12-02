@@ -103,6 +103,56 @@ async function run()
     unfolded_res.space = unfolded_res.pg_effsize * LPOptimizer.pg_list_space_efficiency(unfolded_res.int_pgs, osd_weights, 0, 1);
     LPOptimizer.print_change_stats(unfolded_res, false);
     assert.equal(res.space, 100, 'Initial distribution');
+
+    await test_ordered_repeated_hosts();
+    await test_ordered_dc_rule();
+}
+
+function kept_positions(prev, pgs)
+{
+    return pgs.every((pg, i) => prev[i].every((osd, j) => !pg.includes(osd) || pg[j] == osd));
+}
+
+async function test_ordered_repeated_hosts()
+{
+    console.log('\n32 PGs, 2 OSDs per host (host=112233), ordered: remove hosts 5 and 6');
+    const nodes = [];
+    for (let i = 1; i <= 12; i++)
+        nodes.push({ id: i, level: 'osd', size: 1, parent: 'host'+(1+(0|((i-1)/2))) });
+    for (let i = 1; i <= 6; i++)
+        nodes.push({ id: 'host'+i, level: 'host' });
+    const rules = DSL.parse_level_indexes({ host: '112233' }, [ 'host', 'osd' ]);
+    const folded = fold_failure_domains(nodes, rules).nodes;
+    const weights = folded.reduce((a, c) => { if (Number(c.id)) { a[c.id] = c.size; } return a; }, {});
+    let res = await LPOptimizer.optimize_initial({ osd_weights: weights,
+        combinator: new DSL.RuleCombinator(folded, rules, 10000, false), pg_size: 6, pg_count: 32, ordered: false });
+    const prev = res.int_pgs;
+    const left = folded.filter(n => n.name != 'host5' && n.name != 'host6');
+    const combinator = new DSL.RuleCombinator(left, rules, 10000, false);
+    res = await LPOptimizer.optimize_change({ prev_pgs: prev, combinator: combinator, pg_size: 6, ordered: true,
+        osd_weights: left.reduce((a, c) => { if (Number(c.id)) { a[c.id] = c.size; } return a; }, {}) });
+    LPOptimizer.print_change_stats(res, false);
+    assert.equal(combinator.check_combinations(res.int_pgs).length, 32, 'New sets follow the placement rule');
+    assert(kept_positions(prev, res.int_pgs), 'Surviving hosts keep their positions');
+}
+
+async function test_ordered_dc_rule()
+{
+    console.log('\n32 PGs, 2 DCs x 3 hosts, dc=1122: remove one host in each DC');
+    const nodes = [ { id: 'dc1', level: 'dc' }, { id: 'dc2', level: 'dc' } ];
+    for (let h = 1; h <= 6; h++)
+        nodes.push({ id: 'host'+h, level: 'host', parent: h <= 3 ? 'dc1' : 'dc2' }, { id: h, level: 'osd', size: 1, parent: 'host'+h });
+    const rules = DSL.parse_level_indexes({ dc: '1122', host: '1234' }, [ 'dc', 'host', 'osd' ]);
+    let res = await LPOptimizer.optimize_initial({ osd_weights: { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1 },
+        combinator: new DSL.RuleCombinator(nodes, rules, 10000, false), pg_size: 4, pg_count: 32, ordered: false });
+    const prev = res.int_pgs;
+    const left = nodes.filter(n => ![ 1, 6, 'host1', 'host6' ].includes(n.id));
+    const combinator = new DSL.RuleCombinator(left, rules, 10000, false);
+    res = await LPOptimizer.optimize_change({ prev_pgs: prev, combinator: combinator, pg_size: 4, ordered: true,
+        osd_weights: { 2: 1, 3: 1, 4: 1, 5: 1 } });
+    LPOptimizer.print_change_stats(res, false);
+    assert.equal(combinator.check_combinations(res.int_pgs).length, 32, 'New sets follow the DC rule');
+    assert(kept_positions(prev, res.int_pgs), 'Surviving OSDs keep their positions under a positional rule');
 }
 
 run().catch(console.error);

@@ -368,6 +368,10 @@ async function optimize_change({ prev_pgs: prev_int_pgs, osd_weights, combinator
     const int_pgs = make_int_pgs(weights, pg_count);
     // Align them with most similar previous PGs
     const new_pgs = align_pgs(prev_int_pgs, int_pgs);
+    if (ordered)
+    {
+        align_positions(prev_int_pgs, new_pgs, combinator);
+    }
     let differs = 0, osd_differs = 0;
     for (let i = 0; i < pg_count; i++)
     {
@@ -445,6 +449,54 @@ function print_change_stats(retval, detailed)
         "Total space (raw): "+Math.round(retval.space*100)/100+" TB, space efficiency: "+
         Math.round(retval.space/(retval.total_space||1)*10000)/100+" %"
     );
+}
+
+// EC chunk number = position: items of the previous set keep their positions, new items fill
+// the vacated ones, rotated by PG number. Items may repeat (folded failure domains)
+function align_positions(prev_int_pgs, new_pgs, combinator)
+{
+    for (let i = 0; i < new_pgs.length; i++)
+    {
+        const prev = prev_int_pgs[i], pg = new_pgs[i];
+        if (prev.length != pg.length)
+            continue;
+        const old_pos = {};
+        for (let j = 0; j < prev.length; j++)
+        {
+            if (prev[j] != NO_OSD)
+            {
+                old_pos[prev[j]] = old_pos[prev[j]] || [];
+                old_pos[prev[j]].push(j);
+            }
+        }
+        // Place pg's own items: prev read from etcd may hold OSD numbers where pg holds strings
+        const kept = pg.map(() => null), fresh = [];
+        for (const osd of pg)
+        {
+            if (old_pos[osd] && old_pos[osd].length)
+                kept[old_pos[osd].shift()] = osd;
+            else
+                fresh.push(osd);
+        }
+        const n = fresh.length || 1;
+        const rotated = (r) =>
+        {
+            const f = [ ...fresh.slice(r), ...fresh.slice(0, r) ];
+            return kept.map(osd => (osd === null ? f.shift() : osd));
+        };
+        // A positional placement rule may forbid an order: try every rotation of the new items
+        let found = null;
+        for (let r = 0; r < n && !found; r++)
+        {
+            const cand = rotated((i+r) % n);
+            if (combinator.check_combinations([ cand ]).length)
+                found = cand;
+        }
+        // Sets with NO_OSD never pass the check: then any order is as good as the optimizer's.
+        // Otherwise keep the optimizer's order if no rotation fits
+        if (found || !combinator.check_combinations([ pg ]).length)
+            new_pgs[i] = found || rotated(i % n);
+    }
 }
 
 function align_pgs(prev_int_pgs, int_pgs)
