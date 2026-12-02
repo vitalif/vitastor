@@ -1145,10 +1145,10 @@ void osd_t::report_pg_states()
             {
                 // Prevent race conditions (for the case when the monitor is updating this key at the same time)
                 pg.history_changed = false;
-                pg.reporting_epoch = pg.epoch;
                 std::string history_key = base64_encode(st_cli->etcd_prefix+"/pg/history/"+std::to_string(pg.pool_id)+"/"+std::to_string(pg.pg_num));
                 json11::Json::object history_value = {
-                    { "epoch", pg.epoch },
+                    // Only report_epoch() moves the epoch, for the first modification; other history updates keep it
+                    { "epoch", std::max(pg.reported_epoch, pg.reporting_epoch) },
                     { "all_peers", pg.all_peers },
                     { "osd_sets", pg.target_history },
                 };

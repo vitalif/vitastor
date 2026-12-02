@@ -992,6 +992,7 @@ bool osd_t::report_epoch(pg_t & pg)
                     st_cli->pool_config[pg.pool_id].pg_config[pg.pg_num].target_history = pg.target_history;
                 }
             }
+            pg.reporting_epoch = pg.epoch;
             pg.history_changed = true;
             report_pg_states();
         }
