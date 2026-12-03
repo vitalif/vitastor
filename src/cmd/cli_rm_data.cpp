@@ -109,6 +109,12 @@ struct rm_inode_t
                         fprintf(stderr, "Failed to remove object %jx:%jx from PG %u (retval=%d)\n",
                             op->inode, op->offset, cur_list->pg_num, op->retval);
                         error_count++;
+                        if (op->retval == -ETIMEDOUT)
+                        {
+                            // The PG did not come up in time: don't wait for it again for each of its objects
+                            inactive_pgs.insert(cur_list->pg_num);
+                            cur_list->obj_pos = cur_list->objects.end();
+                        }
                     }
                     else
                     {

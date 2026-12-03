@@ -1223,6 +1223,7 @@ resume_1:
                         // Set "wait_up" timer
                         clock_gettime(CLOCK_REALTIME, &op->wait_up_until);
                         op->wait_up_until.tv_sec += client_wait_up_timeout;
+                        reset_retry_timer(client_wait_up_timeout*1000);
                     }
                     else
                     {
@@ -1239,6 +1240,9 @@ resume_1:
                                 op->retval = -ETIMEDOUT;
                             break;
                         }
+                        // reset_retry_timer() keeps a shorter timer, which may have fired for another operation
+                        reset_retry_timer(std::max(1l, (op->wait_up_until.tv_sec - tv.tv_sec)*1000 +
+                            (op->wait_up_until.tv_nsec - tv.tv_nsec + 999999)/1000000));
                     }
                 }
                 if (op->parts[i].flags & PART_RETRY)
