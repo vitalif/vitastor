@@ -2656,6 +2656,75 @@ void test_peering_sends_replies_before_calc()
     printf("test_peering_sends_replies_before_calc passed\n");
 }
 
+// Regression test: when one PG finishes scrubbing while other active PGs on the
+// same OSD have later next_scrub timestamps, pick_next_scrub() must re-arm the
+// global scrub timer for the earliest remaining PG instead of leaving
+// scrub_nearest_ts unset (auto_scrub=false) or pinned to a 30d interval (auto_scrub=true).
+void test_scrub_rearms_timer_for_later_pgs(bool auto_scrub)
+{
+    printf("test_scrub_rearms_timer_for_later_pgs(auto_scrub=%s)\n", auto_scrub ? "true" : "false");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 3,
+        { { 1, 2 }, { 1, 2 }, { 1, 2 } });
+
+    timespec tv_now;
+    clock_gettime(CLOCK_REALTIME, &tv_now);
+    uint64_t ts_pg1 = tv_now.tv_sec + 120;
+    uint64_t ts_pg2 = tv_now.tv_sec + 60;
+    uint64_t ts_pg3 = tv_now.tv_sec - 1;
+
+    f.st_cli->set("/vitastor/pg/history/1/1", json11::Json::object {
+        { "next_scrub", (double)ts_pg1 },
+    });
+    f.st_cli->set("/vitastor/pg/history/1/2", json11::Json::object {
+        { "next_scrub", (double)ts_pg2 },
+    });
+    f.st_cli->set("/vitastor/pg/history/1/3", json11::Json::object {
+        { "next_scrub", (double)ts_pg3 },
+    });
+
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "auto_scrub", auto_scrub },
+        { "scrub_interval", "30d" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+
+    f.connect_peer(2);
+    f.complete_peering_empty();
+    assert(f.pg(1, 1).state & PG_ACTIVE);
+    assert(f.pg(1, 2).state & PG_ACTIVE);
+    assert(f.pg(1, 3).state & PG_ACTIVE);
+
+    // PG 3 was already due, so complete_peering_empty()->pump() started its scrub
+    // and queued a local BS_OP_LIST. Return an empty object list to finish PG 3.
+    assert(f.pg(1, 3).state & PG_SCRUBBING);
+    assert(f.bs->queued.size() == 1);
+    f.reply_local_list({}, 0);
+    f.pump();
+
+    assert(!(f.pg(1, 3).state & PG_SCRUBBING));
+    if (auto_scrub)
+        assert(f.pg(1, 3).next_scrub > ts_pg1);
+    else
+        assert(f.pg(1, 3).next_scrub == 0);
+
+    // Global timer must now be armed for PG 2 (earliest remaining PG, +60s)
+    assert(f.scrub_nearest_ts() == ts_pg2);
+    assert(f.scrub_timer_id() >= 0);
+
+    // Advancing the timer past 60s must fire it and wake up scrub for PG 2
+    f.tfd->tick((timespec){ .tv_sec = 61, .tv_nsec = 0 });
+    assert(f.scrub_timer_id() == -1);
+    assert(f.scrub_nearest_ts() == 0);
+
+    printf("test_scrub_rearms_timer_for_later_pgs(auto_scrub=%s) passed\n", auto_scrub ? "true" : "false");
+}
+
 // Invariant (3) via stop_pg
 void test_pg_stop_drops_dirty_client()
 {
@@ -5855,5 +5924,7 @@ int main(int narg, char *args[])
     test_peering_yields_after_repeer();
     test_peering_yields_between_pgs();
     test_peering_sends_replies_before_calc();
+    test_scrub_rearms_timer_for_later_pgs(false);
+    test_scrub_rearms_timer_for_later_pgs(true);
     return 0;
 }

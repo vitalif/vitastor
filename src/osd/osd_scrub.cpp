@@ -129,6 +129,7 @@ int osd_t::pick_next_scrub(object_id & next_oid)
         pg_it = pgs.begin();
         rescan = false;
     }
+    pg_t *nearest_pg = NULL;
     while (pg_it != pgs.end())
     {
         if ((pg_it->second.state & PG_ACTIVE) && pg_it->second.next_scrub && pg_it->second.next_scrub <= tv_now.tv_sec)
@@ -210,6 +211,11 @@ int osd_t::pick_next_scrub(object_id & next_oid)
                 scrub_cur_list = {};
             }
         }
+        else if ((pg_it->second.state & PG_ACTIVE) && pg_it->second.next_scrub > tv_now.tv_sec)
+        {
+            if (!nearest_pg || pg_it->second.next_scrub < nearest_pg->next_scrub)
+                nearest_pg = &pg_it->second;
+        }
         pg_it++;
         if (pg_it == pgs.end() && rescan)
         {
@@ -217,6 +223,11 @@ int osd_t::pick_next_scrub(object_id & next_oid)
             pg_it = pgs.begin();
             rescan = false;
         }
+    }
+    // Re-arm the single global scrub timer for the earliest remaining PG, if any
+    if (nearest_pg)
+    {
+        schedule_scrub(*nearest_pg);
     }
     // Scanned all PGs - no more scrubs to do
     return 0;

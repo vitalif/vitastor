@@ -604,4 +604,7 @@ struct osd_test_fixture_t
     {
         return osd->add_object_to_set(pg, oid, osd_set, old_pg_state, log_at_level);
     }
+
+    uint64_t scrub_nearest_ts() { return osd->scrub_nearest_ts; }
+    int scrub_timer_id() { return osd->scrub_timer_id; }
 };
