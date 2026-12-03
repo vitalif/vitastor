@@ -545,7 +545,7 @@ sub _monkey_patch_qemu_blockdev_options
 
     my ($vtype) = $plugin->parse_volname($volname);
     die "cannot use volume of type '$vtype' as a QEMU blockdevice\n"
-        if $vtype ne 'images' && $vtype ne 'iso' && $vtype ne 'import';
+        if $vtype ne 'vm-vol' && $vtype ne 'vm-state' && $vtype ne 'images' && $vtype ne 'iso' && $vtype ne 'import';
 
     return $plugin->qemu_blockdev_options($scfg, $storeid, $volname, $machine_version, $options);
 }
