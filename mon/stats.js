@@ -9,6 +9,7 @@ function derive_osd_stats(st, prev, prev_diff)
         return diff;
     }
     const timediff = BigInt(st.time*1000 - prev.time*1000);
+    // iops are in 1/1000 op/s until sum_op_stats() and sum_inode_stats() add them up
     for (const op in st.op_stats||{})
     {
         const pr = prev && prev.op_stats && prev.op_stats[op];
@@ -17,7 +18,7 @@ function derive_osd_stats(st, prev, prev_diff)
         const b = c.bytes - BigInt(pr && pr.bytes||0);
         const us = c.usec - BigInt(pr && pr.usec||0);
         const n = c.count - BigInt(pr && pr.count||0);
-        diff.op_stats[op] = { ...c, bps: n > 0 ? b*1000n/timediff : 0n, iops: n > 0 ? n*1000n/timediff : 0n, lat: n > 0 ? us/n : 0n };
+        diff.op_stats[op] = { ...c, bps: n > 0 ? b*1000n/timediff : 0n, iops: n > 0 ? n*1000000n/timediff : 0n, lat: n > 0 ? us/n : 0n };
     }
     for (const op in st.subop_stats||{})
     {
@@ -26,7 +27,7 @@ function derive_osd_stats(st, prev, prev_diff)
         c = { usec: BigInt(c.usec||0), count: BigInt(c.count||0) };
         const us = c.usec - BigInt(pr && pr.usec||0);
         const n = c.count - BigInt(pr && pr.count||0);
-        diff.subop_stats[op] = { ...c, iops: n > 0 ? n*1000n/timediff : 0n, lat: n > 0 ? us/n : 0n };
+        diff.subop_stats[op] = { ...c, iops: n > 0 ? n*1000000n/timediff : 0n, lat: n > 0 ? us/n : 0n };
     }
     for (const op in st.recovery_stats||{})
     {
@@ -35,7 +36,7 @@ function derive_osd_stats(st, prev, prev_diff)
         c = { bytes: BigInt(c.bytes||0), count: BigInt(c.count||0) };
         const b = c.bytes - BigInt(pr && pr.bytes||0);
         const n = c.count - BigInt(pr && pr.count||0);
-        diff.recovery_stats[op] = { ...c, bps: n > 0 ? b*1000n/timediff : 0n, iops: n > 0 ? n*1000n/timediff : 0n };
+        diff.recovery_stats[op] = { ...c, bps: n > 0 ? b*1000n/timediff : 0n, iops: n > 0 ? n*1000000n/timediff : 0n };
     }
     diff.inode_stats = {};
     for (const pool_id in st.inode_stats||{})
@@ -52,7 +53,7 @@ function derive_osd_stats(st, prev, prev_diff)
                 const n = BigInt(c.count||0) - BigInt(pr && pr.count||0);
                 inode_diff[op] = {
                     bps: n > 0 ? (BigInt(c.bytes||0) - BigInt(pr && pr.bytes||0))*1000n/timediff : 0n,
-                    iops: n > 0 ? n*1000n/timediff : 0n,
+                    iops: n > 0 ? n*1000000n/timediff : 0n,
                     lat: n > 0 ? (BigInt(c.usec||0) - BigInt(pr && pr.usec||0))/n : 0n,
                 };
             }
@@ -104,6 +105,10 @@ function sum_op_stats(all_osd, prev_stats)
             if (sum_diff[type][op].lat)
             {
                 sum_diff[type][op].lat /= sum_diff[type][op].iops;
+            }
+            if (sum_diff[type][op].iops)
+            {
+                sum_diff[type][op].iops = (sum_diff[type][op].iops + 999n) / 1000n;
             }
         }
     }
@@ -305,6 +310,7 @@ function sum_inode_stats(state, prev_stats)
                 const op_st = inode_stats[pool_id][inode_num][op];
                 if (op_st.lat)
                     op_st.lat /= op_st.iops;
+                op_st.iops = (op_st.iops + 999n) / 1000n;
                 if (op_st.bps > 0 || op_st.iops > 0)
                     nonzero = true;
             }
