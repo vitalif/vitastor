@@ -40,7 +40,7 @@ function make_state(pg_count, global_config)
 
 function spread(pg_config, up_osds)
 {
-    const counts = count_primaries(pg_config);
+    const counts = count_primaries(pg_config)[1] || {};
     const all = Object.keys(up_osds).map(osd => counts[osd]||0);
     return { max: Math.max(...all), min: Math.min(...all) };
 }
@@ -133,12 +133,79 @@ function test_counts_on_pg_count_change()
         prev_pgs, prev_pgs.slice(0, 32), [], counts);
     const want = count_primaries(save_to);
     for (const osd in up_except([]))
-        assert.equal(counts[osd]||0, want[osd]||0, 'OSD '+osd);
+        assert.equal(counts[1][osd]||0, want[1][osd]||0, 'OSD '+osd);
     counts = count_primaries(state.pg.config);
     save_new_pgs_txn({}, { compare: [], success: [] }, state, '/vitastor', 1, 1, up_except([]), {},
         prev_pgs, [], [], counts);
-    assert(Object.values(counts).every(n => n == 0), 'a deleted pool gives back its primaries');
+    assert(Object.values(counts[1]).every(n => n == 0), 'a deleted pool gives back its primaries');
     console.log('primary counts: exact after a PG count change and a pool deletion');
+}
+
+// Pools of different size on 3 hosts x 3 OSDs: after OSD restarts and the calm passes the primaries are even
+// in every pool, not just in the sum of pools, whichever pool has the lowest id; a cluster skewed that way
+// before the change (host 3 leads no PG of the big pool) is evened out too
+function test_several_pools()
+{
+    const osds = [ 1, 2, 3, 4, 5, 6, 7, 8, 9 ], host = (h) => osds.slice(h*3, h*3+3);
+    const up = (down) => osds.reduce((a, osd) => { if (!down.includes(osd)) a[osd] = true; return a; }, {});
+    const cfg = { sticky_primaries: true };
+    const big = { name: 'ec64', scheme: 'ec', pg_size: 3, parity_chunks: 1, pg_minsize: 2, pg_count: 64 };
+    const small = [
+        { name: 'ec16', scheme: 'ec', pg_size: 3, parity_chunks: 1, pg_minsize: 2, pg_count: 16 },
+        { name: 'rep32', scheme: 'replicated', pg_size: 3, pg_minsize: 2, pg_count: 32 },
+    ];
+    const restarts = { host: [ host(2) ], rolling: [ host(0), host(1), host(2) ], osd: [ [ 7 ] ], skewed: [ [] ] };
+    for (const big_first of [ true, false ])
+    {
+        for (const restart in restarts)
+        {
+            const state = { config: { pools: {} }, pg: { config: { items: {} } } };
+            (big_first ? [ big, ...small ] : [ ...small, big ]).forEach((pool_cfg, i) =>
+            {
+                const pool_id = i+1;
+                state.config.pools[pool_id] = { ...pool_cfg, failure_domain: 'host' };
+                state.pg.config.items[pool_id] = {};
+                // One OSD of each host per PG, positions rotated
+                for (let pg = 1; pg <= pool_cfg.pg_count; pg++)
+                    state.pg.config.items[pool_id][pg] = { primary: 0,
+                        osd_set: [ 0, 1, 2 ].map(pos => host((pg + pos) % 3)[(Math.floor(pg / 3) + pos) % 3]) };
+                state.pg.config = recheck_primary(state, cfg, up([]), {});
+            });
+            if (restart == 'skewed')
+            {
+                for (const pool_id in state.config.pools)
+                {
+                    const { name, parity_chunks } = state.config.pools[pool_id];
+                    for (const pg_cfg of Object.values(state.pg.config.items[pool_id]))
+                    {
+                        const cand = pg_cfg.osd_set.slice(0, 3 - (parity_chunks||0));
+                        pg_cfg.primary = cand.find(osd => name == 'ec64' ? osd < 7 : osd >= 7) || pg_cfg.primary;
+                    }
+                }
+            }
+            for (const down of restarts[restart])
+            {
+                state.pg.config = recheck_primary(state, cfg, up(down), {}) || state.pg.config;
+                state.pg.config = recheck_primary(state, cfg, up([]), {}) || state.pg.config;
+                let passes = 0, cur;
+                while ((cur = recheck_primary(state, cfg, up([]), {}, true)))
+                {
+                    state.pg.config = cur;
+                    assert(++passes < 50, 'rebalance converges');
+                }
+            }
+            for (const pool_id in state.config.pools)
+            {
+                const { name, pg_count } = state.config.pools[pool_id];
+                const items = Object.values(state.pg.config.items[pool_id]);
+                const all = osds.map(osd => items.filter(pg_cfg => pg_cfg.primary == osd).length);
+                assert(Math.max(...all) <= Math.ceil(pg_count / osds.length) + 1 &&
+                    (pg_count < 2*osds.length || Math.min(...all) > 0),
+                    `${restart} restart, ${big_first ? 'big pool first' : 'big pool last'}: ${name} primaries ${all.join(' ')}`);
+            }
+        }
+    }
+    console.log('several pools: primaries even in every pool after host, rolling and single OSD restarts and from a skew');
 }
 
 const log = console.log;
@@ -147,4 +214,5 @@ test_host_restart();
 test_rebalance_when_calm();
 test_new_sets_keep_primaries();
 test_counts_on_pg_count_change();
+test_several_pools();
 console.log('OK');

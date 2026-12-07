@@ -190,7 +190,7 @@ and [raw_placement](pool.en.md#raw_placement) for pools which don't use this fea
 Keep the primary OSD of each PG while it is alive and still one of the PG's
 primary candidates, and give a PG that needs a new primary (because its
 primary failed or left the PG) to the candidate which is primary for the
-fewest PGs of all pools.
+fewest PGs of this pool, and on a tie, of all pools.
 
 By default primaries are picked by PG number and move back as soon as their
 OSD returns. Every such move restarts the PG on both OSDs, and picking by PG
@@ -206,7 +206,7 @@ have to, or when the cluster is calm: see [primary_rebalance_time](#primary_reba
 With [sticky_primaries](#sticky_primaries), the monitor evens out primary
 OSDs once all PGs have stayed clean and no OSD went up or down for this
 number of seconds: a live primary moves to another candidate of its PG when
-it is primary for at least 2 PGs more than that candidate. Each such move
+it is primary for at least 2 PGs of the same pool more than that candidate. Each such move
 restarts the PG on both OSDs, so it is only done in a calm cluster, and one
 pass gives each OSD at most one new primary: the next pass waits until the
 cluster is calm again. 0 disables it.
