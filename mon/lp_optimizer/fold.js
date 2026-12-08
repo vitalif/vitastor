@@ -7,7 +7,7 @@
 // node_list = same input as for index_tree()
 // rules = [ level, operator, value ][][]
 // returns { nodes: new_node_list, leaves: { new_folded_node_id: [ extracted_leaf_nodes... ] } }
-function fold_failure_domains(node_list, rules)
+function fold_failure_domains(node_list, rules, max_prev_osd = 0)
 {
     const interest = {};
     for (const level_rules of rules)
@@ -16,7 +16,7 @@ function fold_failure_domains(node_list, rules)
             interest[rule[0]] = true;
     }
     const max_numeric_id = node_list.reduce((a, c) => a < (0|c.id) ? (0|c.id) : a, 0);
-    let next_id = max_numeric_id;
+    let next_id = Math.max(max_numeric_id, max_prev_osd);
     const node_map = node_list.reduce((a, c) => { a[c.id||''] = c; return a; }, {});
     const old_ids_by_new = {};
     const extracted_nodes = {};

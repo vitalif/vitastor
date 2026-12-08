@@ -2,7 +2,7 @@
 // License: VNPL-1.1 (see README.md for details)
 
 const assert = require('assert');
-const { fold_failure_domains, unfold_failure_domains, adjust_distribution } = require('./fold.js');
+const { fold_failure_domains, unfold_failure_domains, adjust_distribution, fold_prev_pgs } = require('./fold.js');
 const DSL = require('./dsl_pgs.js');
 const LPOptimizer = require('./lp_optimizer.js');
 const stableStringify = require('../stable-stringify.js');
@@ -106,6 +106,7 @@ async function run()
 
     await test_ordered_repeated_hosts();
     await test_ordered_dc_rule();
+    test_fold_prev_pgs();
 }
 
 function kept_positions(prev, pgs)
@@ -153,6 +154,39 @@ async function test_ordered_dc_rule()
     LPOptimizer.print_change_stats(res, false);
     assert.equal(combinator.check_combinations(res.int_pgs).length, 32, 'New sets follow the DC rule');
     assert(kept_positions(prev, res.int_pgs), 'Surviving OSDs keep their positions under a positional rule');
+}
+
+function test_fold_prev_pgs()
+{
+    console.log('\nfold_prev_pgs');
+    // 3 nodes with 2 OSDs each (1-6); OSD 6 is down, so max_prev_osd is 6 and folded host IDs start at 7 (7, 8, 9)
+    const node_list = [
+        { id: 1, level: 'osd', size: 1, parent: 'host1' },
+        { id: 2, level: 'osd', size: 1, parent: 'host1' },
+        { id: 3, level: 'osd', size: 1, parent: 'host2' },
+        { id: 4, level: 'osd', size: 1, parent: 'host2' },
+        { id: 5, level: 'osd', size: 1, parent: 'host3' },
+        { id: 'host1', level: 'host' },
+        { id: 'host2', level: 'host' },
+        { id: 'host3', level: 'host' },
+    ];
+    const prev_pgs = [
+        [1, 3, 5],
+        [2, 4, 6],
+    ];
+    const max_prev_osd = prev_pgs.reduce((a, pg) => pg.reduce((m, id) => m < (0|id) ? (0|id) : m, a), 0);
+    const { leaves: extracted_nodes } = fold_failure_domains(node_list, [], max_prev_osd);
+    const folded_prev = fold_prev_pgs(prev_pgs, extracted_nodes);
+    assert.deepStrictEqual(folded_prev, [
+        ['7', '8', '9'],
+        ['7', '8', 6],
+    ]);
+
+    // No folding (e.g. failure_domain: 'osd', extracted_nodes is empty): keep all OSDs unchanged
+    assert.deepStrictEqual(fold_prev_pgs(prev_pgs, {}), [
+        [1, 3, 5],
+        [2, 4, 6],
+    ]);
 }
 
 run().catch(console.error);
