@@ -199,9 +199,11 @@ function test_several_pools()
                 const { name, pg_count } = state.config.pools[pool_id];
                 const items = Object.values(state.pg.config.items[pool_id]);
                 const all = osds.map(osd => items.filter(pg_cfg => pg_cfg.primary == osd).length);
-                assert(Math.max(...all) <= Math.ceil(pg_count / osds.length) + 1 &&
+                assert(
+                    Math.max(...all) <= Math.ceil(pg_count / osds.length) + 1 &&
                     (pg_count < 2*osds.length || Math.min(...all) > 0),
-                    `${restart} restart, ${big_first ? 'big pool first' : 'big pool last'}: ${name} primaries ${all.join(' ')}`);
+                    `${restart} restart, ${big_first ? 'big pool first' : 'big pool last'}: ${name} primaries ${all.join(' ')}`
+                );
             }
         }
     }
