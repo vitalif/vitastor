@@ -274,6 +274,7 @@ async function generate_pool_pgs(state, global_config, pool_id, osd_tree, levels
         pg_size: pool_cfg.pg_size,
         pg_minsize: pool_cfg.pg_minsize,
         ordered: pool_cfg.scheme != 'replicated',
+        tolerance: global_config.pg_optimize_tolerance,
     };
     let optimize_result;
     // Re-shuffle PGs if pg/config.hash is empty

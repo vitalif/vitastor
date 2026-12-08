@@ -237,20 +237,47 @@ function calc_intersect_weights(old_pg_size, pg_size, pg_count, prev_weights, al
     return move_weights;
 }
 
+// Check if all used OSDs are live and per-OSD load is within tolerance
+function can_shortcut({ prev_int_pgs, prev_pg_per_osd, cur_osd_load, osd_weights, pg_size, pg_minsize, parity_space, total_weight, tolerance = { abs: 1.5, rel: 0.015 } })
+{
+    const pg_count = prev_int_pgs.length;
+    for (const osd in prev_pg_per_osd)
+    {
+        if (osd !== NO_OSD && !(Number(osd_weights[osd]) > 0))
+        {
+            return false;
+        }
+    }
+    const max_slots = prev_int_pgs.reduce((a, c) => Math.max(a, c.filter(e => e != NO_OSD).length), 0);
+    const pg_effsize = Math.min(pg_minsize, max_slots) + Math.max(0, Math.min(pg_size, max_slots) - pg_minsize) * parity_space;
+    for (const osd in osd_weights)
+    {
+        if (!(Number(osd_weights[osd]) > 0))
+        {
+            continue;
+        }
+        const cur_l = cur_osd_load[osd] || 0;
+        const tgt_l = osd_weights[osd] * pg_effsize / total_weight * pg_count;
+        if (Math.abs(cur_l - tgt_l) > Math.max(tolerance.abs, tgt_l * tolerance.rel))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Try to minimize data movement
-async function optimize_change({ prev_pgs: prev_int_pgs, osd_weights, combinator, pg_size = 3, pg_minsize = 2, parity_space = 1, ordered = false })
+async function optimize_change({ prev_pgs: prev_int_pgs, osd_weights, combinator, pg_size = 3, pg_minsize = 2, parity_space = 1, ordered = false, tolerance = { abs: 1.5, rel: 0.015 } })
 {
     if (!osd_weights)
     {
         return null;
     }
-    // FIXME: use parity_chunks with parity_space instead of pg_minsize
-    let all_pgs = make_cyclic(combinator.random_combinations(), parity_space);
-    let pg_effsize = Object.values(all_pgs).reduce((a, c) => Math.max(a, c.filter(e => e != NO_OSD).length), 0);
-    pg_effsize = Math.min(pg_minsize, pg_effsize) + Math.max(0, Math.min(pg_size, pg_effsize) - pg_minsize) * parity_space;
     const pg_count = prev_int_pgs.length;
+    const total_weight = Object.values(osd_weights).reduce((a, c) => Number(a) + Number(c), 0);
     const prev_weights = {};
     const prev_pg_per_osd = {};
+    const cur_osd_load = {};
     for (const pg of prev_int_pgs)
     {
         const pg_name = 'pg_'+pg.join('_');
@@ -258,15 +285,42 @@ async function optimize_change({ prev_pgs: prev_int_pgs, osd_weights, combinator
         for (let i = 0; i < pg.length; i++)
         {
             const osd = pg[i];
+            const slot_weight = (i >= pg_minsize ? parity_space : 1);
             prev_pg_per_osd[osd] = prev_pg_per_osd[osd] || [];
-            prev_pg_per_osd[osd].push([ pg_name, (i >= pg_minsize ? parity_space : 1) ]);
+            prev_pg_per_osd[osd].push([ pg_name, slot_weight ]);
+            cur_osd_load[osd] = (cur_osd_load[osd] || 0) + slot_weight;
         }
     }
-    const old_pg_size = prev_int_pgs[0].length;
+    const old_pg_size = prev_int_pgs.length ? prev_int_pgs[0].length : pg_size;
+    // Check deduplicated old combinations from prev_weights instead of full prev_int_pgs to avoid redundant rule checks
+    const still_valid = (old_pg_size == pg_size)
+        ? combinator.check_combinations(Object.keys(prev_weights).map(pg_name => pg_name.substr(3).split('_')))
+        : [];
+    if (pg_count && total_weight > 0 && still_valid.length === Object.keys(prev_weights).length &&
+        can_shortcut({ prev_int_pgs, prev_pg_per_osd, cur_osd_load, osd_weights, pg_size, pg_minsize, parity_space, total_weight, tolerance }))
+    {
+        const max_slots = prev_int_pgs.reduce((a, c) => Math.max(a, c.filter(e => e != NO_OSD).length), 0);
+        const pg_effsize = Math.min(pg_minsize, max_slots) + Math.max(0, Math.min(pg_size, max_slots) - pg_minsize) * parity_space;
+        const kept_pgs = prev_int_pgs.map(pg => [ ...pg ]);
+        return {
+            prev_pgs: prev_int_pgs,
+            score: pg_count * (pg_size + 1),
+            weights: { ...prev_weights },
+            int_pgs: kept_pgs,
+            differs: 0,
+            osd_differs: 0,
+            pg_effsize,
+            space: pg_effsize * pg_list_space_efficiency(kept_pgs, osd_weights, pg_minsize, parity_space),
+            total_space: total_weight,
+        };
+    }
+    // FIXME: use parity_chunks with parity_space instead of pg_minsize
+    let all_pgs = make_cyclic(combinator.random_combinations(), parity_space);
+    let pg_effsize = Object.values(all_pgs).reduce((a, c) => Math.max(a, c.filter(e => e != NO_OSD).length), 0);
+    pg_effsize = Math.min(pg_minsize, pg_effsize) + Math.max(0, Math.min(pg_size, pg_effsize) - pg_minsize) * parity_space;
     // Get all combinations
     if (old_pg_size == pg_size)
     {
-        const still_valid = combinator.check_combinations(Object.keys(prev_weights).map(pg_name => pg_name.substr(3).split('_')));
         for (const pg of still_valid)
         {
             all_pgs['pg_'+pg.join('_')] = pg;
@@ -289,7 +343,6 @@ async function optimize_change({ prev_pgs: prev_int_pgs, osd_weights, combinator
     // Calculate total weight - old PG weights
     const all_pg_names = all_pgs.map(pg => 'pg_'+pg.join('_'));
     const all_pgs_hash = all_pg_names.reduce((a, c) => { a[c] = true; return a; }, {});
-    const total_weight = Object.values(osd_weights).reduce((a, c) => Number(a) + Number(c), 0);
     // Generate the LP problem
     let lp = '';
     lp += 'max: '+all_pg_names.map(pg_name => (

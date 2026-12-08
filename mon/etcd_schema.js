@@ -64,6 +64,8 @@ const etcd_tree = {
             osd_out_time: 600, // seconds. min: 0
             placement_levels: { datacenter: 1, rack: 2, host: 3, osd: 4, ... },
             use_old_pg_combinator: false,
+            // Max allowed per-OSD load deviation (abs slots / rel ratio) to shortcut PG re-optimization
+            pg_optimize_tolerance: { abs: 1.5, rel: 0.015 },
             sticky_primaries: false,
             primary_rebalance_time: 300, // seconds. 0 disables
             osd_backfillfull_ratio: 0.99,
