@@ -458,8 +458,11 @@ func (ns *NodeServer) NodeStageVolume(ctx context.Context, req *csi.NodeStageVol
     {
         if (!notmnt)
         {
-            klog.Errorf("target path %s is already mounted", targetPath)
-            return nil, fmt.Errorf("target path %s is already mounted", targetPath)
+            // NodeStageVolume must be idempotent (CSI spec): kubelet stages the volumes of running pods
+            // again after its own restart and retries forever on error. kubelet gives every volume
+            // its own staging path, so what is mounted here is the requested volume
+            klog.Infof("target path %s is already mounted, nothing to do", targetPath)
+            return &csi.NodeStageVolumeResponse{}, nil
         }
         var finfo os.FileInfo
         finfo, err = os.Stat(targetPath)
@@ -949,8 +952,10 @@ func (ns *NodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
     }
     else if (!notmnt)
     {
-        klog.Errorf("target path %s is already mounted", targetPath)
-        return nil, fmt.Errorf("target path %s is already mounted", targetPath)
+        // Idempotent (CSI spec): the target path of the pod is already bind-mounted,
+        // e.g. kubelet publishes the volume again after its own restart
+        klog.Infof("target path %s is already mounted, nothing to do", targetPath)
+        return &csi.NodePublishVolumeResponse{}, nil
     }
 
     if (ctxVars["vitastorfs"] != "")
