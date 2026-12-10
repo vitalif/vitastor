@@ -5,7 +5,7 @@ const fs = require('fs');
 const http = require('http');
 const https = require('https');
 const WebSocket = require('ws');
-const { b64, local_ips } = require('./utils.js');
+const { b64, elect_master, local_ips } = require('./utils.js');
 
 const MON_STOPPED = 'Monitor instance is stopped';
 
@@ -252,22 +252,7 @@ class EtcdAdapter
 
     async become_master()
     {
-        const state = { ...this.mon.get_mon_state(), id: ''+this.mon.etcd_lease_id };
-        console.log('Waiting to become master');
-        // eslint-disable-next-line no-constant-condition
-        while (1)
-        {
-            const res = await this.etcd_call('/kv/txn', {
-                compare: [ { target: 'CREATE', create_revision: 0, key: b64(this.mon.config.etcd_prefix+'/mon/master') } ],
-                success: [ { requestPut: { key: b64(this.mon.config.etcd_prefix+'/mon/master'), value: b64(JSON.stringify(state)), lease: ''+this.mon.etcd_lease_id } } ],
-            }, this.mon.config.etcd_start_timeout, 0);
-            if (res.succeeded)
-            {
-                break;
-            }
-            await new Promise(ok => setTimeout(ok, this.mon.config.etcd_start_timeout));
-        }
-        console.log('Became master');
+        await elect_master(this.mon, (...args) => this.etcd_call(...args));
     }
 
     async etcd_call(path, body, timeout, retries)

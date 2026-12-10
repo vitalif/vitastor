@@ -5,7 +5,7 @@ const AntiEtcd = require('antietcd');
 
 const vitastor_auth_filter = require('./vitastor_auth_filter.js');
 const vitastor_persist_filter = require('./vitastor_persist_filter.js');
-const { b64, local_ips } = require('./utils.js');
+const { b64, elect_master, local_ips } = require('./utils.js');
 
 class AntiEtcdAdapter
 {
@@ -172,22 +172,7 @@ class AntiEtcdAdapter
             // etcd_proxy mode: there is no Antietcd cluster and no raft leader to follow,
             // but several monitors share the same etcd, so the master is elected through
             // etcd in the same way as in etcd_adapter.js
-            const state = { ...this.mon.get_mon_state(), id: ''+this.mon.etcd_lease_id };
-            console.log('Waiting to become master');
-            // eslint-disable-next-line no-constant-condition
-            while (1)
-            {
-                const res = await this.etcd_call('/kv/txn', {
-                    compare: [ { target: 'CREATE', create_revision: 0, key: b64(this.mon.config.etcd_prefix+'/mon/master') } ],
-                    success: [ { requestPut: { key: b64(this.mon.config.etcd_prefix+'/mon/master'), value: b64(JSON.stringify(state)), lease: ''+this.mon.etcd_lease_id } } ],
-                }, this.mon.config.etcd_start_timeout, 0);
-                if (res.succeeded)
-                {
-                    break;
-                }
-                await new Promise(ok => setTimeout(ok, this.mon.config.etcd_start_timeout));
-            }
-            console.log('Became master');
+            await elect_master(this.mon, (...args) => this.etcd_call(...args));
             return;
         }
         if (!this.antietcd.cluster)
