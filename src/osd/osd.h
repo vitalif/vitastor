@@ -186,6 +186,7 @@ class osd_t
     osd_messenger_t msgr;
     bool use_perms = false;
     int etcd_failed_attempts = 0;
+    uint64_t etcd_lease_ttl = 0;
     std::string etcd_lease_id;
     json11::Json self_state;
     bool loading_peer_config = false;
@@ -311,6 +312,7 @@ class osd_t
     json11::Json on_load_pgs_checks_hook();
     void on_load_pgs_hook(bool success);
     void bind_socket();
+    void wait_old_osd_state(uint64_t waited = 0);
     void acquire_lease();
     json11::Json get_osd_state();
     void create_osd_state();

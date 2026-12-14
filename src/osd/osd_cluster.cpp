@@ -518,8 +518,7 @@ void osd_t::on_load_config_hook(json11::Json::object & global_config)
     etcd_global_config_loaded = true;
     init_blockstore([this]()
     {
-        bind_socket();
-        acquire_lease();
+        wait_old_osd_state();
     });
 }
 
@@ -530,14 +529,57 @@ void osd_t::on_reload_config_hook(json11::Json::object & global_config)
     renew_lease(true);
 }
 
+// A killed OSD leaves its state key in etcd until its lease expires, and etcd restarts lease
+// TTLs when its leader changes. So recheck the key for up to 3 TTLs, and only then start listening
+void osd_t::wait_old_osd_state(uint64_t waited)
+{
+    std::string state_key = st_cli->etcd_prefix+"/osd/state/"+std::to_string(osd_num);
+    // Maximum lease TTL is (report interval) + retries * (timeout + repeat interval)
+    etcd_lease_ttl = etcd_report_interval+(st_cli->max_etcd_attempts*(2*st_cli->etcd_quick_timeout)+999)/1000;
+    st_cli->etcd_txn(json11::Json::object {
+        { "success", json11::Json::array {
+            json11::Json::object {
+                { "request_range", json11::Json::object {
+                    { "key", base64_encode(state_key) },
+                } }
+            },
+        } },
+    }, st_cli->etcd_quick_timeout, 0, 0, [this, state_key, waited](std::string err, json11::Json data)
+    {
+        uint64_t max_wait = 3000*etcd_lease_ttl;
+        if (err != "")
+        {
+            printf("Error reading OSD state from etcd: %s, retrying\n", err.c_str());
+        }
+        else if (data["responses"][0]["response_range"]["kvs"][0]["lease"].is_null() || waited >= max_wait)
+        {
+            // If the key is still there, create_osd_state() says that the OSD is up and exits
+            bind_socket();
+            acquire_lease();
+            return;
+        }
+        else if (!waited)
+        {
+            printf(
+                "[OSD %ju] Key %s already exists in etcd, waiting up to %ju seconds for its lease to expire\n",
+                this->osd_num, state_key.c_str(), max_wait/1000
+            );
+        }
+        uint64_t next = err != "" ? waited : waited+st_cli->etcd_quick_timeout;
+        tfd->set_timer(st_cli->etcd_quick_timeout, false, [this, next](int timer_id)
+        {
+            wait_old_osd_state(next);
+        });
+    });
+}
+
 // Acquire lease
 void osd_t::acquire_lease()
 {
     // Apply no_inode_stats before the first statistics report
     apply_no_inode_stats();
-    // Maximum lease TTL is (report interval) + retries * (timeout + repeat interval)
     st_cli->etcd_call("/lease/grant", json11::Json::object {
-        { "TTL", etcd_report_interval+(st_cli->max_etcd_attempts*(2*st_cli->etcd_quick_timeout)+999)/1000 }
+        { "TTL", etcd_lease_ttl }
     }, st_cli->etcd_quick_timeout, 0, 0, [this](std::string err, json11::Json data)
     {
         if (err != "" || data["ID"].string_value() == "")
