@@ -5,7 +5,7 @@ const AntiEtcd = require('antietcd');
 
 const vitastor_auth_filter = require('./vitastor_auth_filter.js');
 const vitastor_persist_filter = require('./vitastor_persist_filter.js');
-const { b64, local_ips } = require('./utils.js');
+const { b64, elect_master, local_ips } = require('./utils.js');
 
 class AntiEtcdAdapter
 {
@@ -167,6 +167,14 @@ class AntiEtcdAdapter
 
     async become_master()
     {
+        if (!this.antietcd.cluster && this.antietcd.cfg.etcd_proxy)
+        {
+            // etcd_proxy mode: there is no Antietcd cluster and no raft leader to follow,
+            // but several monitors share the same etcd, so the master is elected through
+            // etcd in the same way as in etcd_adapter.js
+            await elect_master(this.mon, (...args) => this.etcd_call(...args));
+            return;
+        }
         if (!this.antietcd.cluster)
         {
             console.log('Running in non-clustered mode');
