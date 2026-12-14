@@ -192,6 +192,7 @@ class osd_t
     std::set<pool_pg_num_t> pg_state_dirty;
     bool etcd_global_config_loaded = false;
     bool pg_config_applied = false;
+    bool watch_progress_retry = false;
     // Set in ~osd_t before clients start dying: cancellation callbacks of unfinished
     // operations must not drive the state machines on half-destroyed internals
     bool in_destruction = false;

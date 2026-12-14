@@ -318,10 +318,40 @@ void etcd_state_client_mock_t::etcd_call_nopause(std::string api, json11::Json p
     store->etcd_call(api, payload, callback, this);
 }
 
-void etcd_state_client_mock_t::mock_apply_changes(std::map<std::string, etcd_kv_t> & changes)
+void etcd_state_client_mock_t::request_watch_progress()
 {
+    progress_requests++;
+}
+
+void etcd_state_client_mock_t::mock_progress()
+{
+    config_watch_lags = false;
+    auto held = std::move(lagging_config_changes);
+    lagging_config_changes.clear();
+    etcd_watch_revision_config = etcd_watch_revision_osd = etcd_watch_revision_pg = store->mod_revision;
+    mock_apply_changes(held);
+    // A real client calls the hook for a message without events too
+    if (held.empty() && on_change_hook != NULL)
+        on_change_hook(held);
+}
+
+void etcd_state_client_mock_t::mock_apply_changes(std::map<std::string, etcd_kv_t> & all_changes)
+{
+    std::map<std::string, etcd_kv_t> changes;
+    for (auto & kv: all_changes)
+    {
+        if (config_watch_lags && kv.first.substr(0, etcd_prefix.size()+8) == etcd_prefix+"/config/")
+            lagging_config_changes[kv.first] = kv.second;
+        else
+            changes[kv.first] = kv.second;
+    }
     for (auto & kv: changes)
+    {
         parse_state(kv.second);
+        // One message carries all watches here, as antietcd does
+        if (!config_watch_lags && etcd_watch_revision_config < kv.second.mod_revision)
+            etcd_watch_revision_config = kv.second.mod_revision;
+    }
     // A real client can't react to any change before its load finished: the
     // watch starts after the range read. Stash changes until then, otherwise
     // the OSD applies half-loaded configs (PGs start with epoch 0 and write a

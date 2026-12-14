@@ -869,7 +869,7 @@ again:
 
 void osd_t::apply_pg_config()
 {
-    bool all_applied = true;
+    bool all_applied = true, progress_requested = false;
     for (auto & pool_item: st_cli->pool_config)
     {
         auto & pool_cfg = pool_item.second;
@@ -972,7 +972,15 @@ void osd_t::apply_pg_config()
                     {
                         if (pg_cfg.cur_primary == this->osd_num)
                         {
-                            // PG locked, continue
+                            // PG locked, continue. But a primary must know every /config/ change made before its lock
+                            if (st_cli->etcd_watch_revision_config < pg_cfg.cur_state_rev)
+                            {
+                                if (!progress_requested)
+                                    st_cli->request_watch_progress();
+                                progress_requested = true;
+                                all_applied = false;
+                                continue;
+                            }
                         }
                         else
                         {
@@ -1036,6 +1044,16 @@ void osd_t::apply_pg_config()
     }
     report_pg_states();
     this->pg_config_applied = all_applied;
+    if (progress_requested && !watch_progress_retry)
+    {
+        // etcd drops a progress request while a watch of the connection is not in sync, and syncs them every 100 ms
+        watch_progress_retry = true;
+        tfd->set_timer(200, false, [this](int)
+        {
+            watch_progress_retry = false;
+            apply_pg_config();
+        });
+    }
 }
 
 struct reporting_pg_t

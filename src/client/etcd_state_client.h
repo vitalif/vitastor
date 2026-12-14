@@ -50,6 +50,7 @@ struct pg_config_t
     bool pause;
     osd_num_t cur_primary;
     int cur_state;
+    uint64_t cur_state_rev;
     uint64_t epoch;
     uint64_t next_scrub;
 };
@@ -206,6 +207,8 @@ public:
     void etcd_txn(json11::Json txn, int timeout, int retries, int interval, std::function<void(std::string, json11::Json)> callback);
     void etcd_txn_slow(json11::Json txn, std::function<void(std::string, json11::Json)> callback);
     virtual void etcd_add_watch(json11::Json watch) = 0;
+    // Asks etcd to tell how far all watches are; the answer comes as a watch message without events
+    virtual void request_watch_progress() = 0;
     virtual std::string get_username() = 0;
     void load_global_config(std::function<void(const std::string &)> cb);
     virtual void load_global_config() = 0;

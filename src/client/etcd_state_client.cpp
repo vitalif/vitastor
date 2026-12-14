@@ -781,6 +781,7 @@ void etcd_state_client_t::parse_state(const etcd_kv_t & kv)
             pg_cfg.state_exists = false;
             pg_cfg.cur_primary = 0;
             pg_cfg.cur_state = 0;
+            pg_cfg.cur_state_rev = 0;
             if (on_change_pg_state_hook)
             {
                 on_change_pg_state_hook(pool_id, pg_num, prev_primary);
@@ -818,6 +819,7 @@ void etcd_state_client_t::parse_state(const etcd_kv_t & kv)
             }
             pg_cfg.cur_primary = cur_primary;
             pg_cfg.cur_state = state;
+            pg_cfg.cur_state_rev = kv.mod_revision;
             if (on_change_pg_state_hook)
             {
                 on_change_pg_state_hook(pool_id, pg_num, prev_primary);

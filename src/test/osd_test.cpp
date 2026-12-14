@@ -5769,6 +5769,60 @@ void test_chained_read_through_incomplete_parent()
     printf("test_chained_read_through_incomplete_parent passed\n");
 }
 
+// A new primary must know every inode change made before it took the PG: etcd watches are not ordered with each other
+void test_peering_waits_for_config_watch()
+{
+    printf("test_peering_waits_for_config_watch\n");
+
+    osd_test_fixture_t f;
+    f.st_cli->set("/vitastor/config/pools", json11::Json::object {
+        { "1", json11::Json::object {
+            { "name", "pool_1" },
+            { "scheme", "replicated" },
+            { "pg_size", 2 },
+            { "pg_minsize", 1 },
+            { "pg_count", 1 },
+            { "failure_domain", "osd" },
+        } },
+    });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    // An inode changes, but the /config/ watch of this OSD is behind
+    f.st_cli->config_watch_lags = true;
+    f.st_cli->set("/vitastor/config/inode/1/1", json11::Json::object { { "name", "img@s" }, { "readonly", true } });
+    assert(f.st_cli->inode_config.find(INODE_WITH_POOL(1, 1)) == f.st_cli->inode_config.end());
+    // The /pg/ watch is not: the OSD gets the PG and locks it
+    f.st_cli->set("/vitastor/pg/config", json11::Json::object {
+        { "items", json11::Json::object {
+            { "1", json11::Json::object {
+                { "1", json11::Json::object { { "osd_set", json11::Json::array { 1, 2 } }, { "primary", 1 } } },
+            } },
+        } },
+    });
+    f.ringloop->loop();
+    assert(f.st_cli->pool_config[1].pg_config[1].cur_primary == 1);
+    assert(f.pg(1, 1).state == PG_STARTING);
+    assert(f.st_cli->progress_requests > 0);
+    // etcd drops a request made while a watch is not in sync: the OSD asks again
+    int asked = f.st_cli->progress_requests;
+    f.tfd->tick((timespec){ .tv_sec = 0, .tv_nsec = 200000000 });
+    f.ringloop->loop();
+    assert(f.st_cli->progress_requests > asked);
+    assert(f.pg(1, 1).state == PG_STARTING);
+    // etcd answers when the watch has caught up: only then the PG is peered
+    f.st_cli->mock_progress();
+    f.ringloop->loop();
+    assert(f.st_cli->inode_config.at(INODE_WITH_POOL(1, 1)).readonly);
+    assert(f.pg(1, 1).state != PG_STARTING);
+
+    printf("test_peering_waits_for_config_watch passed\n");
+}
+
 // A primary LIST with min_stripe above max_stripe must be rejected,
 // not walk the unclean object lists from lower_bound(min) past upper_bound(max)
 void test_primary_list_inverted_range()
@@ -5926,5 +5980,6 @@ int main(int narg, char *args[])
     test_peering_sends_replies_before_calc();
     test_scrub_rearms_timer_for_later_pgs(false);
     test_scrub_rearms_timer_for_later_pgs(true);
+    test_peering_waits_for_config_watch();
     return 0;
 }

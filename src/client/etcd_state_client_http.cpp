@@ -44,6 +44,16 @@ etcd_state_client_http_t::~etcd_state_client_http_t()
     etcd_watches_initialised = -1;
 }
 
+void etcd_state_client_http_t::request_watch_progress()
+{
+    if (etcd_watch_ws && etcd_watches_initialised >= ETCD_TOTAL_WATCHES)
+    {
+        http_post_message(etcd_watch_ws, WS_TEXT, json11::Json(json11::Json::object {
+            { "progress_request", json11::Json::object { } }
+        }).dump());
+    }
+}
+
 void etcd_state_client_http_t::etcd_add_watch(json11::Json watch)
 {
     if (etcd_watch_ws)

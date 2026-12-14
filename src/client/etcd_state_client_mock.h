@@ -79,6 +79,12 @@ struct etcd_state_client_mock_t: public etcd_state_client_t
     // The store applies a change to the client's own view of the cluster
     void mock_apply_changes(std::map<std::string, etcd_kv_t> & changes);
     void etcd_add_watch(json11::Json watch) override;
+    // The /config/ watch lags: its changes and its revision are held back until mock_progress()
+    bool config_watch_lags = false;
+    int progress_requests = 0;
+    std::map<std::string, etcd_kv_t> lagging_config_changes;
+    void request_watch_progress() override;
+    void mock_progress();
     std::string get_username() override;
     void load_global_config() override;
     void load_pgs() override;
