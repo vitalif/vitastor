@@ -215,8 +215,11 @@ class Mon
         {
             console.log('Revision '+msg.header.revision+' events: ');
         }
-        this.etcd_watch_revision = BigInt(msg.header.revision)+BigInt(1);
-        for (const e of msg.events||[])
+        // A watcher that catches up gets its events in portions, each with the current etcd revision in the header
+        const events = msg.events||[];
+        this.etcd_watch_revision = BigInt(msg.watch_id && !msg.created && events.length
+            ? events[events.length-1].kv.mod_revision : msg.header.revision)+BigInt(1);
+        for (const e of events)
         {
             const kv = this.parse_kv(e.kv);
             const key = kv.key.substr(this.config.etcd_prefix.length);

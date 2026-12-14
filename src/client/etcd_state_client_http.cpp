@@ -420,6 +420,12 @@ void etcd_state_client_http_t::start_etcd_watcher_selected()
                     // into one message and just omits watch_id.
                     // So we also have to handle the case where watch_id is -1 or not present (0).
                     auto watch_rev = data["result"]["header"]["revision"].uint64_value();
+                    auto & events = data["result"]["events"].array_items();
+                    if (watch_id && watch_id != UINT64_MAX && events.size())
+                    {
+                        // A watcher that catches up gets its events in portions, each with the current etcd revision in the header
+                        watch_rev = events[events.size()-1]["kv"]["mod_revision"].uint64_value();
+                    }
                     if (!watch_id || watch_id == UINT64_MAX)
                         etcd_watch_revision_config = etcd_watch_revision_osd = etcd_watch_revision_pg = watch_rev;
                     else if (watch_id == ETCD_CONFIG_WATCH_ID)
