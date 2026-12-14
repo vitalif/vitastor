@@ -1,7 +1,10 @@
 // Copyright (c) Vitaliy Filippov, 2019+
 // License: VNPL-1.1 (see README.md for details)
 
+const assert = require('assert');
 const { compat, flatten_tree } = require('./simple_pgs.js');
+const DSL = require('./dsl_pgs.js');
+const { fold_failure_domains } = require('./fold.js');
 const LPOptimizer = require('./lp_optimizer.js');
 
 const osd_tree = {
@@ -77,6 +80,40 @@ const crush_tree = [
     ] },
 ];
 
+async function test_coupled_rotation()
+{
+    console.log('\n64 PGs, EC 4+2 (rack=112233, host=123456, ordered=true)');
+    const nodes = [];
+    for (let r = 1; r <= 4; r++)
+    {
+        nodes.push({ id: 'rack'+r, level: 'rack' });
+        for (let h = 1; h <= 2; h++)
+        {
+            const host_id = 'host'+((r-1)*2 + h);
+            nodes.push({ id: host_id, level: 'host', parent: 'rack'+r });
+            for (let o = 1; o <= 2; o++)
+            {
+                nodes.push({ id: ((r-1)*4 + (h-1)*2 + o), level: 'osd', size: 1, parent: host_id });
+            }
+        }
+    }
+    const rules = DSL.parse_level_indexes({ rack: '112233', host: '123456' }, [ 'rack', 'host', 'osd' ]);
+    const { nodes: folded_nodes } = fold_failure_domains(nodes, rules);
+    const osd_weights = folded_nodes.reduce((a, c) => { if (Number(c.id)) a[c.id] = c.size; return a; }, {});
+    const combinator = new DSL.RuleCombinator(folded_nodes, rules, 10000, true);
+    const res = await LPOptimizer.optimize_initial({
+        osd_weights,
+        combinator,
+        pg_size: 6,
+        pg_minsize: 5,
+        pg_effsize: 4,
+        pg_count: 64,
+        ordered: true,
+    });
+    assert.equal(combinator.check_combinations(res.int_pgs).length, res.int_pgs.length);
+    LPOptimizer.print_change_stats(res, false);
+}
+
 async function run()
 {
     let res;
@@ -111,6 +148,8 @@ async function run()
     console.log('\n256 PGs, size=3, failure domain=rack');
     res = await LPOptimizer.optimize_initial(compat({ osd_tree: flatten_tree(crush_tree, {}, 1, 3), pg_size: 3, pg_count: 256 }));
     LPOptimizer.print_change_stats(res, false);
+
+    await test_coupled_rotation();
 }
 
 run().catch(console.error);

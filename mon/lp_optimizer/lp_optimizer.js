@@ -95,7 +95,7 @@ async function optimize_initial({ osd_weights, combinator, pg_count, pg_size = 3
         console.log(lp);
         throw new Error('Problem is infeasible or unbounded - is it a bug?');
     }
-    const int_pgs = make_int_pgs(lp_result.vars, pg_count, ordered);
+    const int_pgs = make_int_pgs(lp_result.vars, pg_count, ordered, combinator);
     const eff = pg_list_space_efficiency(int_pgs, osd_weights, pg_minsize, parity_space);
     const res = {
         score: lp_result.score,
@@ -136,7 +136,7 @@ function shuffle(array)
     }
 }
 
-function make_int_pgs(weights, pg_count, round_robin)
+function make_int_pgs(weights, pg_count, round_robin, combinator)
 {
     const total_weight = Object.values(weights).reduce((a, c) => Number(a) + Number(c), 0);
     let int_pgs = [];
@@ -146,12 +146,27 @@ function make_int_pgs(weights, pg_count, round_robin)
     {
         let cur_pg = pg_name.substr(3).split('_');
         let n = Math.round(weights[pg_name] / weight_left * pg_left);
+        let shift_step = 1;
+        if (round_robin && n > 1 && combinator && combinator.check_combinations)
+        {
+            // Probe the smallest valid cyclic shift step (e.g., step 2 for coupled rules like rack=112233)
+            shift_step = cur_pg.length;
+            for (let step = 1; step < cur_pg.length; step++)
+            {
+                const shifted = [ ...cur_pg.slice(step), ...cur_pg.slice(0, step) ];
+                if (combinator.check_combinations([ shifted ]).length > 0)
+                {
+                    shift_step = step;
+                    break;
+                }
+            }
+        }
         for (let i = 0; i < n; i++)
         {
             int_pgs.push([ ...cur_pg ]);
-            if (round_robin)
+            if (round_robin && shift_step < cur_pg.length)
             {
-                cur_pg.push(cur_pg.shift());
+                cur_pg = [ ...cur_pg.slice(shift_step), ...cur_pg.slice(0, shift_step) ];
             }
         }
         weight_left -= weights[pg_name];
