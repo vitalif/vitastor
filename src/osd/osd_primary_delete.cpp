@@ -813,8 +813,8 @@ finish:
         if (!forget && (pg.state & PG_ACTIVE))
         {
             // Something failed - retry tombstone cleanup from the event loop
-            recovery_last_pg = {};
-            recovery_last_oid = {};
+            recovery_last_pg[OSD_REC_TOMBSTONE] = {};
+            recovery_last_oid[OSD_REC_TOMBSTONE] = {};
             peering_state = peering_state | OSD_RECOVERING;
         }
         // Release write_queue and continue other operations

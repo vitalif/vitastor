@@ -409,8 +409,8 @@ bool osd_t::continue_pg_peering(pg_t & pg)
             {
                 // Restart recovery from degraded objects
                 this->recovery_pick = 0;
-                this->recovery_last_pg = {};
-                this->recovery_last_oid = {};
+                this->recovery_last_pg[OSD_REC_DEGRADED] = {};
+                this->recovery_last_oid[OSD_REC_DEGRADED] = {};
             }
         }
         return true;

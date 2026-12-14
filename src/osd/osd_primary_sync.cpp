@@ -260,8 +260,8 @@ resume_6:
         if (op_data->del_seq_snapshot > sync_del_done && tombstone_objects > 0)
         {
             sync_del_done = op_data->del_seq_snapshot;
-            recovery_last_pg = {};
-            recovery_last_oid = {};
+            recovery_last_pg[OSD_REC_TOMBSTONE] = {};
+            recovery_last_oid[OSD_REC_TOMBSTONE] = {};
             peering_state = peering_state | OSD_RECOVERING;
         }
         for (int i = 0; i < op_data->dirty_pg_count; i++)

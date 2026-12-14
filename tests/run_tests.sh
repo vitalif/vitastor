@@ -167,6 +167,7 @@ OLD=1 IMMEDIATE_COMMIT=1 ./test_enospc.sh
 OLD=1 IMMEDIATE_COMMIT=1 SCHEME=xor ./test_enospc.sh
 
 ./test_recovery_enospc.sh
+./test_recovery_pg_switch.sh
 
 ./test_scrub.sh
 ZERO_OSD=2 ./test_scrub.sh

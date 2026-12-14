@@ -266,11 +266,12 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us)
     {
         return false;
     }
-    // Cycle through degraded (recovery), misplaced (rebalance) and tombstone
-    // cleanup, restarting the scan from the kind handled last time
+    // Degraded objects (recovery) and tombstones (cleanup) take turns,
+    // misplaced objects (rebalance) wait until both have nothing to pick
+    int other = recovery_pick == OSD_REC_DEGRADED ? OSD_REC_TOMBSTONE : OSD_REC_DEGRADED;
     for (int tried = 0; tried < OSD_REC_MAX; tried++)
     {
-        int kind = (recovery_pick + tried) % OSD_REC_MAX;
+        int kind = tried == 0 ? recovery_pick : (tried == 1 ? other : OSD_REC_MISPLACED);
         if ((kind == OSD_REC_DEGRADED && no_recovery) || (kind == OSD_REC_MISPLACED && no_rebalance))
         {
             continue;
@@ -280,9 +281,12 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us)
             kind == OSD_REC_MISPLACED ? (PG_ACTIVE | PG_DEGRADED | PG_HAS_MISPLACED) : (PG_ACTIVE | PG_HAS_TOMB);
         auto check = kind == OSD_REC_DEGRADED ? (PG_ACTIVE | PG_HAS_DEGRADED) :
             kind == OSD_REC_MISPLACED ? (PG_ACTIVE | PG_HAS_MISPLACED) : (PG_ACTIVE | PG_HAS_TOMB);
-        // Restart scanning from the same PG as the last time
+        // Each kind restarts from its own last object, then rescans from the beginning
+        auto & last_pg = recovery_last_pg[kind];
+        auto & last_oid = recovery_last_oid[kind];
+        bool from_start = !last_pg.pool_id;
     restart:
-        for (auto pg_it = pgs.lower_bound(recovery_last_pg); pg_it != pgs.end(); pg_it++)
+        for (auto pg_it = pgs.lower_bound(last_pg); pg_it != pgs.end(); pg_it++)
         {
             auto & src = kind == OSD_REC_DEGRADED ? pg_it->second.degraded_objects :
                 kind == OSD_REC_MISPLACED ? pg_it->second.misplaced_objects : pg_it->second.tomb_objects;
@@ -299,13 +303,13 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us)
                 if (pool_it != st_cli->pool_config.end() && pool_it->second.backfillfull)
                 {
                     // Skip the pool
-                    recovery_last_pg.pool_id++;
-                    recovery_last_pg.pg_num = 0;
+                    last_pg = { .pool_id = pg_it->first.pool_id+1, .pg_num = 0 };
+                    last_oid = {};
                     goto restart;
                 }
             }
             // Restart scanning from the next object
-            for (auto obj_it = src.upper_bound(recovery_last_oid); obj_it != src.end(); obj_it++)
+            for (auto obj_it = src.upper_bound(pg_it->first == last_pg ? last_oid : object_id{}); obj_it != src.end(); obj_it++)
             {
                 if (kind == OSD_REC_TOMBSTONE)
                 {
@@ -318,24 +322,30 @@ bool osd_t::pick_next_recovery(osd_recovery_op_t &op, uint64_t now_us)
                 if (recovery_ops.find(obj_it->first) == recovery_ops.end())
                 {
                     op.kind = kind;
-                    recovery_pick = (kind + 1) % OSD_REC_MAX;
-                    recovery_last_oid = op.oid = obj_it->first;
-                    recovery_pg_done++;
+                    if (kind != OSD_REC_MISPLACED)
+                        recovery_pick = kind == OSD_REC_DEGRADED ? OSD_REC_TOMBSTONE : OSD_REC_DEGRADED;
+                    last_pg = pg_it->first;
+                    last_oid = op.oid = obj_it->first;
                     // Switch to another PG after recovery_pg_switch operations
                     // to always mix all PGs during recovery but still benefit
                     // from recovery queue depth greater than 1
-                    if (recovery_pg_done >= recovery_pg_switch)
+                    if (++recovery_pg_done[kind] >= recovery_pg_switch)
                     {
-                        recovery_pg_done = 0;
-                        recovery_last_pg.pg_num++;
-                        recovery_last_oid = {};
+                        recovery_pg_done[kind] = 0;
+                        last_pg.pg_num++;
+                        last_oid = {};
                     }
                     return true;
                 }
             }
         }
-        recovery_last_pg = {};
-        recovery_last_oid = {};
+        last_pg = {};
+        last_oid = {};
+        if (!from_start)
+        {
+            from_start = true;
+            goto restart;
+        }
     }
     return false;
 }

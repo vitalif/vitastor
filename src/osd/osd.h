@@ -224,9 +224,10 @@ class osd_t
     robin_hood::unordered_set<osd_op_t*> pending_owned_ops;
     std::map<object_id, osd_op_t*> scrub_ops;
     int recovery_pick = 0;
-    pool_pg_num_t recovery_last_pg = {};
-    object_id recovery_last_oid = {};
-    int recovery_pg_done = 0, recovery_done = 0;
+    pool_pg_num_t recovery_last_pg[OSD_REC_MAX] = {};
+    object_id recovery_last_oid[OSD_REC_MAX] = {};
+    int recovery_pg_done[OSD_REC_MAX] = {};
+    int recovery_done = 0;
     int recovery_retry_timer_id = -1;
     osd_op_t *autosync_op = NULL;
     int autosync_copies_to_delete = 0;

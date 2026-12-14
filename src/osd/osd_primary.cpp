@@ -792,8 +792,8 @@ pg_osd_set_state_t* osd_t::add_object_to_set(pg_t & pg, const object_id oid, con
             {
                 // Restart recovery from degraded objects
                 recovery_pick = 0;
-                recovery_last_pg = {};
-                recovery_last_oid = {};
+                recovery_last_pg[OSD_REC_DEGRADED] = {};
+                recovery_last_oid[OSD_REC_DEGRADED] = {};
             }
             ringloop->wakeup();
         }

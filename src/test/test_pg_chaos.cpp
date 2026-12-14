@@ -4000,8 +4000,8 @@ void chaos_t::run(uint64_t steps)
             "peering_state=%x no_recovery=%d no_rebalance=%d\n",
             pg.state, pg.dead_peers.size(), pg.tomb_objects.size(),
             pg.copies_to_delete_after_sync.size(), f.osd->recovery_ops.size(),
-            f.osd->recovery_pick, f.osd->recovery_last_pg.pool_id, f.osd->recovery_last_pg.pg_num,
-            f.osd->recovery_last_oid.inode, f.osd->recovery_last_oid.stripe,
+            f.osd->recovery_pick, f.osd->recovery_last_pg[OSD_REC_TOMBSTONE].pool_id, f.osd->recovery_last_pg[OSD_REC_TOMBSTONE].pg_num,
+            f.osd->recovery_last_oid[OSD_REC_TOMBSTONE].inode, f.osd->recovery_last_oid[OSD_REC_TOMBSTONE].stripe,
             f.osd->peering_state, (int)f.osd->no_recovery, (int)f.osd->no_rebalance);
         for (auto & it: pg.tomb_objects)
         {
