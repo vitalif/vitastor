@@ -70,6 +70,11 @@ bool blockstore_impl_t::intent_write_allowed(blockstore_op_t *op, heap_entry_t *
     {
         return false;
     }
+    // In-place intent writes must not overwrite the data block under an in-flight read or compaction
+    if (heap->is_entry_locked(op->oid))
+    {
+        return false;
+    }
     // Intent-writes are disabled if "absolutely correct during compaction" checksum validation algorithm is enabled
     // We could also do RMW here when perfect_csum_update is enabled, but it's unclear if we need it
     if (perfect_csum_update && dsk.csum_block_size > dsk.bitmap_granularity &&

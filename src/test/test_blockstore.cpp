@@ -2572,6 +2572,294 @@ static void test_read_error_is_not_edom()
     free(read_op.buf);
 }
 
+static void test_intent_write_during_inflight_read(uint32_t csum_block)
+{
+    printf("\n-- test_intent_write_during_inflight_read(csum_block=%u)\n", csum_block);
+
+    bs_test_t test;
+    test.default_cfg();
+    if (csum_block > 0)
+        test.config["csum_block_size"] = std::to_string(csum_block);
+    else
+    {
+        test.config["data_csum_type"] = "none";
+        test.config.erase("csum_block_size");
+    }
+    test.init();
+
+    object_id oid = { .inode = 1, .stripe = 0 };
+    uint32_t block_size = test.bs->dsk.data_block_size;
+
+    blockstore_op_t op;
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = oid;
+    op.version = 1;
+    op.offset = 0;
+    op.len = block_size;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+    memset(op.buf, 0xAA, block_size);
+    test.exec_op(&op);
+    assert(op.retval == (int)op.len);
+    assert(test.bs->heap->read_entry(oid)->type() == BS_HEAP_BIG_WRITE);
+
+    io_uring_sqe held_sqe = {};
+    ring_data_t *held_data = NULL;
+    test.sqe_handler = [&](io_uring_sqe *sqe)
+    {
+        if (!held_data && sqe->fd == MOCK_DATA_FD && sqe->opcode == IORING_OP_READV &&
+            sqe->off >= test.bs->dsk.data_offset)
+        {
+            held_sqe = *sqe;
+            held_data = (ring_data_t*)sqe->user_data;
+            return true;
+        }
+        return false;
+    };
+
+    bool rd_done = false;
+    blockstore_op_t rd;
+    rd.opcode = BS_OP_READ;
+    rd.oid = oid;
+    rd.version = UINT64_MAX;
+    rd.offset = 0;
+    rd.len = block_size;
+    rd.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+    memset(rd.buf, 0xCC, block_size);
+    rd.callback = [&](blockstore_op_t *op) { rd_done = true; };
+    test.bs->enqueue_op(&rd);
+    while (!held_data)
+        test.ringloop->loop();
+    assert(!rd_done);
+
+    // Concurrent 4K write while the read SQE is still in flight
+    blockstore_op_t wr;
+    wr.opcode = BS_OP_WRITE_STABLE;
+    wr.oid = oid;
+    wr.version = 2;
+    wr.offset = 0;
+    wr.len = 4096;
+    wr.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(wr.buf, 0xBB, 4096);
+    test.exec_op(&wr);
+    assert(wr.retval == (int)wr.len);
+
+    // Complete the held read SQE after the concurrent write finishes
+    test.sqe_handler = nullptr;
+    bool ok = test.data_disk->submit(&held_sqe);
+    assert(ok);
+    test.ringloop->mark_completed(held_data);
+    while (!rd_done)
+        test.ringloop->loop();
+
+    assert(rd.retval == (int)rd.len);
+    assert(rd.version == 1);
+    assert(memcheck(rd.buf, 0xAA, rd.len));
+    assert(test.bs->heap->read_entry(oid)->entry_type == (BS_HEAP_SMALL_WRITE|BS_HEAP_STABLE));
+
+    // Verify subsequent read observes v2
+    rd.version = UINT64_MAX;
+    test.exec_op(&rd);
+    assert(rd.retval == (int)rd.len);
+    assert(rd.version == 2);
+    assert(memcheck(rd.buf, 0xBB, 4096));
+    assert(memcheck(rd.buf + 4096, 0xAA, rd.len - 4096));
+
+    // Once no read holds the lock, compaction and subsequent intent writes succeed
+    test.force_compaction();
+    wr.version = 3;
+    wr.offset = 4096;
+    wr.len = 4096;
+    memset(wr.buf, 0xCC, 4096);
+    test.exec_op(&wr);
+    assert(wr.retval == (int)wr.len);
+    uint16_t expected_type = (csum_block > 4096 ? BS_HEAP_INTENT_WRITE : BS_HEAP_BIG_INTENT) | BS_HEAP_STABLE;
+    assert(test.bs->heap->read_entry(oid)->entry_type == expected_type);
+
+    rd.version = UINT64_MAX;
+    test.exec_op(&rd);
+    assert(rd.retval == (int)rd.len);
+    assert(rd.version == 3);
+    assert(memcheck(rd.buf, 0xBB, 4096));
+    assert(memcheck(rd.buf + 4096, 0xCC, 4096));
+    assert(memcheck(rd.buf + 8192, 0xAA, rd.len - 8192));
+
+    free(op.buf);
+    free(wr.buf);
+    free(rd.buf);
+}
+
+// Concurrent writes during coarse-checksum INTENT_WRITE compaction must fall back to
+// SMALL_WRITE instead of overwriting the data block in place under compaction reads
+static void test_intent_write_during_compaction(bool perfect)
+{
+    printf("\n-- test_intent_write_during_compaction(perfect=%d)\n", perfect);
+
+    bs_test_t test;
+    test.default_cfg();
+    test.config["csum_block_size"] = "16384";
+    // Single flusher keeps v2 and v3 compactions strictly sequential
+    test.config["max_flusher_count"] = "1";
+    // Aligned 16K writes are required for INTENT_WRITE when perfect_csum_update is enabled
+    if (perfect)
+    {
+        test.config["atomic_write_size"] = "16384";
+        test.config["perfect_csum_update"] = "1";
+    }
+    else
+    {
+        test.config["atomic_write_size"] = "4096";
+        test.config["perfect_csum_update"] = "0";
+    }
+    test.init();
+
+    object_id oid = { .inode = 1, .stripe = 0 };
+    uint32_t block_size = test.bs->dsk.data_block_size;
+
+    blockstore_op_t op;
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = oid;
+    op.version = 1;
+    op.offset = 0;
+    op.len = block_size;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+    memset(op.buf, 0xAA, block_size);
+    test.exec_op(&op);
+    assert(op.retval == (int)op.len);
+    assert(test.bs->heap->read_entry(oid)->type() == BS_HEAP_BIG_WRITE);
+
+    blockstore_op_t wr;
+    wr.opcode = BS_OP_WRITE_STABLE;
+    wr.oid = oid;
+    wr.version = 2;
+    wr.offset = 0;
+    wr.len = perfect ? 16384 : 4096;
+    wr.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 16384);
+    memset(wr.buf, 0xBB, wr.len);
+    test.exec_op(&wr);
+    assert(wr.retval == (int)wr.len);
+    assert(test.bs->heap->read_entry(oid)->entry_type == (BS_HEAP_INTENT_WRITE|BS_HEAP_STABLE));
+
+    // Hold compaction's data-area reads before disk execution so v3 runs while they are in flight
+    std::vector<io_uring_sqe> held_v2_sqes;
+    test.sqe_handler = [&](io_uring_sqe *sqe)
+    {
+        if (sqe->fd == MOCK_DATA_FD && sqe->opcode == IORING_OP_READV &&
+            sqe->off >= test.bs->dsk.data_offset)
+        {
+            held_v2_sqes.push_back(*sqe);
+            return true;
+        }
+        return false;
+    };
+
+    test.bs->flusher->request_trim();
+    size_t expected_reads = perfect ? 1 : 2;
+    while (held_v2_sqes.size() < expected_reads)
+        test.ringloop->loop();
+    test.bs->flusher->release_trim();
+
+    uint64_t compacted_before = test.bs->heap->get_compacted_count();
+
+    // Issue concurrent v3 while v2 compaction holds the object lock
+    wr.version = 3;
+    wr.offset = perfect ? 0 : 4096;
+    wr.len = perfect ? 16384 : 4096;
+    memset(wr.buf, 0xCC, wr.len);
+    test.exec_op(&wr);
+    assert(wr.retval == (int)wr.len);
+
+    blockstore_op_t rd;
+    rd.opcode = BS_OP_READ;
+    rd.oid = oid;
+    rd.offset = 0;
+    rd.len = block_size;
+    rd.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+
+    if (perfect)
+    {
+        // Without the fix, v3 overwrites 0+16K in place and v2 compaction aborts with -EDOM,
+        // leaving compacted_count at compacted_before + 1 instead of + 2
+        test.sqe_handler = nullptr;
+        for (auto & s: held_v2_sqes)
+        {
+            bool ok = test.data_disk->submit(&s);
+            assert(ok);
+            test.ringloop->mark_completed((ring_data_t*)s.user_data);
+        }
+        while (test.bs->flusher->is_active())
+            test.ringloop->loop();
+        assert(test.bs->heap->get_compacted_count() == compacted_before + 2);
+
+        rd.version = UINT64_MAX;
+        test.exec_op(&rd);
+        assert(rd.retval == (int)rd.len);
+        assert(rd.version == 3);
+        assert(memcheck(rd.buf, 0xCC, 16384));
+        assert(memcheck(rd.buf + 16384, 0xAA, block_size - 16384));
+    }
+    else
+    {
+        // Pause v3 compaction at its data read so we can inspect the committed BIG_WRITE(v2)
+        std::vector<io_uring_sqe> held_v3_sqes;
+        test.sqe_handler = [&](io_uring_sqe *sqe)
+        {
+            if (sqe->fd == MOCK_DATA_FD && sqe->opcode == IORING_OP_READV &&
+                sqe->off >= test.bs->dsk.data_offset)
+            {
+                held_v3_sqes.push_back(*sqe);
+                return true;
+            }
+            return false;
+        };
+        for (auto & s: held_v2_sqes)
+        {
+            bool ok = test.data_disk->submit(&s);
+            assert(ok);
+            test.ringloop->mark_completed((ring_data_t*)s.user_data);
+        }
+        while (held_v3_sqes.empty())
+            test.ringloop->loop();
+        test.sqe_handler = nullptr;
+
+        // Verify neither the v2 data snapshot nor BIG_WRITE(v2)'s checksum was polluted by v3
+        rd.version = 2;
+        test.exec_op(&rd);
+        assert(rd.retval == (int)rd.len);
+        assert(rd.version == 2);
+        assert(memcheck(rd.buf, 0xBB, 4096));
+        assert(memcheck(rd.buf + 4096, 0xAA, rd.len - 4096));
+
+        heap_entry_t *head = test.bs->heap->read_entry(oid);
+        assert(head && head->entry_type == (BS_HEAP_SMALL_WRITE|BS_HEAP_STABLE));
+        heap_entry_t *v2_big = test.bs->heap->prev(head);
+        assert(v2_big && v2_big->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE) && v2_big->version == 2);
+        assert(test.bs->heap->calc_block_checksums((uint32_t*)v2_big->get_checksums(test.bs->heap),
+            rd.buf, v2_big->get_int_bitmap(test.bs->heap), 0, 16384, false, nullptr));
+
+        // Let v3 compaction finish and verify the final data
+        for (auto & s: held_v3_sqes)
+        {
+            bool ok = test.data_disk->submit(&s);
+            assert(ok);
+            test.ringloop->mark_completed((ring_data_t*)s.user_data);
+        }
+        while (test.bs->flusher->is_active())
+            test.ringloop->loop();
+
+        rd.version = UINT64_MAX;
+        test.exec_op(&rd);
+        assert(rd.retval == (int)rd.len);
+        assert(rd.version == 3);
+        assert(memcheck(rd.buf, 0xBB, 4096));
+        assert(memcheck(rd.buf + 4096, 0xCC, 4096));
+        assert(memcheck(rd.buf + 8192, 0xAA, block_size - 8192));
+    }
+
+    free(op.buf);
+    free(wr.buf);
+    free(rd.buf);
+}
+
 int main(int narg, char *args[])
 {
     test_simple();
@@ -2606,5 +2894,10 @@ int main(int narg, char *args[])
     test_big_write_after_redirect_intent();
     test_tombstone();
     test_read_error_is_not_edom();
+    test_intent_write_during_inflight_read(4096);
+    test_intent_write_during_inflight_read(16384);
+    test_intent_write_during_inflight_read(0);
+    test_intent_write_during_compaction(true);
+    test_intent_write_during_compaction(false);
     return 0;
 }

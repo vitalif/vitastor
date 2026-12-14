@@ -1627,6 +1627,11 @@ bool blockstore_heap_t::unlock_entry(object_id oid)
     return true;
 }
 
+bool blockstore_heap_t::is_entry_locked(object_id oid)
+{
+    return object_mvcc.find(oid) != object_mvcc.end();
+}
+
 heap_entry_t *blockstore_heap_t::read_entry(object_id oid)
 {
     auto pool_pg_id = get_pg_id(oid.inode, oid.stripe);

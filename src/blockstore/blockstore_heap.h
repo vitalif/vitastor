@@ -299,6 +299,8 @@ public:
     bool is_absent(heap_entry_t *obj, bool wipe_only = false);
     // unlock an entry
     bool unlock_entry(object_id oid);
+    // true if any read or compaction currently holds a lock on the object
+    bool is_entry_locked(object_id oid);
     // set or verify checksums in a write request
     bool calc_checksums(heap_entry_t *wr, uint8_t *data, bool set, uint32_t offset = UINT32_MAX, uint32_t len = UINT32_MAX);
     // set or verify raw block checksums
