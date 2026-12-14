@@ -9,6 +9,14 @@ if ! (mount | grep '/dev type devtmpfs'); then
     sudo bash -c 'mount udev /dev/ -t devtmpfs && mount devpts /dev/pts -t devpts'
 fi
 
+# A sign, a space or a number that overflows int must not resolve to /dev/nbd0
+for NAME in /dev/nbd+0 "/dev/nbd 0" /dev/nbd4294967296; do
+    OUT=$(sudo build/src/client/vitastor-nbd unmap "$NAME" 2>&1 || true)
+    if [[ "$OUT" != *"invalid device name"* ]]; then
+        format_error "unmap '$NAME' did not fail on the device name: $OUT"
+    fi
+done
+
 NBD_DEV=$(sudo build/src/client/vitastor-nbd --config_path $VITASTOR_CFG map --image testimg)
 trap "sudo build/src/client/vitastor-nbd unmap $NBD_DEV"' || true; kill -9 $(jobs -p)' EXIT
 if sudo build/src/client/vitastor-nbd --config_path $VITASTOR_CFG netlink-map $NBD_DEV --image testimg; then

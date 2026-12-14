@@ -413,12 +413,7 @@ public:
             }
             else if (pos == 1)
             {
-                char c = 0;
-                int n = 0;
-                if (sscanf(args[i], "/dev/nbd%d%c", &n, &c) == 1)
-                    cfg["dev_num"] = n;
-                else
-                    cfg["dev_num"] = args[i];
+                cfg["dev_num"] = args[i];
                 pos++;
             }
         }
@@ -437,11 +432,13 @@ public:
             }
             return -1;
         }
-        char c = 0;
-        int n = -1;
-        if (sscanf(cfg["dev_num"].as_string().c_str(), "%d%c", &n, &c) != 1 || n < 0)
+        std::string dev = cfg["dev_num"].as_string();
+        std::string s = dev.substr(0, 8) == "/dev/nbd" ? dev.substr(8) : dev;
+        // The round trip refuses signs, spaces and overflows, which would name another device
+        int n = strtol(s.c_str(), NULL, 10);
+        if (n < 0 || std::to_string(n) != s)
         {
-            fprintf(stderr, "invalid device name: %s, expected /dev/nbdN\n", cfg["dev_num"].as_string().c_str());
+            fprintf(stderr, "invalid device name: %s, expected /dev/nbdN\n", dev.c_str());
             exit(1);
         }
         return n;
