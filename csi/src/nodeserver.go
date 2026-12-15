@@ -1087,10 +1087,81 @@ func (ns *NodeServer) NodeUnpublishVolume(ctx context.Context, req *csi.NodeUnpu
     return &csi.NodeUnpublishVolumeResponse{}, nil
 }
 
-// NodeGetVolumeStats returns volume capacity statistics available for the volume
+// NodeGetVolumeStats returns volume capacity statistics available for the volume:
+// bytes and inodes of the filesystem for a filesystem volume, the device size for a block volume
 func (ns *NodeServer) NodeGetVolumeStats(ctx context.Context, req *csi.NodeGetVolumeStatsRequest) (*csi.NodeGetVolumeStatsResponse, error)
 {
-    return nil, status.Error(codes.Unimplemented, "")
+    volumePath := req.GetVolumePath()
+    if (req.GetVolumeId() == "" || volumePath == "")
+    {
+        return nil, status.Error(codes.InvalidArgument, "VolumeId and VolumePath are required")
+    }
+
+    // Without this check an unmounted target directory would report the node's root filesystem
+    devicePath, err := GetDeviceNameFromMount(volumePath)
+    if (err != nil)
+    {
+        if (os.IsNotExist(err))
+        {
+            return nil, status.Errorf(codes.NotFound, "%s not found", volumePath)
+        }
+        return nil, status.Errorf(codes.Internal, "failed to check mount of %s: %v", volumePath, err)
+    }
+    if (devicePath == "")
+    {
+        return nil, status.Errorf(codes.NotFound, "%s is not a mountpoint", volumePath)
+    }
+
+    fi, err := os.Stat(volumePath)
+    if (err != nil)
+    {
+        if (os.IsNotExist(err))
+        {
+            return nil, status.Errorf(codes.NotFound, "%s not found", volumePath)
+        }
+        return nil, status.Errorf(codes.Internal, "failed to stat %s: %v", volumePath, err)
+    }
+    if (!fi.IsDir())
+    {
+        // Block volume: the target path is a bind mount of the device file
+        size, err := GetBlockDeviceSize(volumePath)
+        if (err != nil)
+        {
+            return nil, status.Errorf(codes.Internal, "failed to get size of %s: %v", volumePath, err)
+        }
+        return &csi.NodeGetVolumeStatsResponse{
+            Usage: []*csi.VolumeUsage{
+                &csi.VolumeUsage{
+                    Unit: csi.VolumeUsage_BYTES,
+                    Total: int64(size),
+                },
+            },
+        }, nil
+    }
+
+    var st syscall.Statfs_t
+    err = syscall.Statfs(volumePath, &st)
+    if (err != nil)
+    {
+        return nil, status.Errorf(codes.Internal, "failed to statfs %s: %v", volumePath, err)
+    }
+    blockSize := int64(st.Bsize)
+    return &csi.NodeGetVolumeStatsResponse{
+        Usage: []*csi.VolumeUsage{
+            &csi.VolumeUsage{
+                Unit: csi.VolumeUsage_BYTES,
+                Total: int64(st.Blocks) * blockSize,
+                Used: int64(st.Blocks - st.Bfree) * blockSize,
+                Available: int64(st.Bavail) * blockSize,
+            },
+            &csi.VolumeUsage{
+                Unit: csi.VolumeUsage_INODES,
+                Total: int64(st.Files),
+                Used: int64(st.Files - st.Ffree),
+                Available: int64(st.Ffree),
+            },
+        },
+    }, nil
 }
 
 // NodeExpandVolume expands the block device and, for filesystem volumes, the filesystem on the node
@@ -1236,6 +1307,13 @@ func (ns *NodeServer) NodeGetCapabilities(ctx context.Context, req *csi.NodeGetC
                 Type: &csi.NodeServiceCapability_Rpc{
                     Rpc: &csi.NodeServiceCapability_RPC{
                         Type: csi.NodeServiceCapability_RPC_EXPAND_VOLUME,
+                    },
+                },
+            },
+            &csi.NodeServiceCapability{
+                Type: &csi.NodeServiceCapability_Rpc{
+                    Rpc: &csi.NodeServiceCapability_RPC{
+                        Type: csi.NodeServiceCapability_RPC_GET_VOLUME_STATS,
                     },
                 },
             },
