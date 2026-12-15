@@ -103,7 +103,7 @@ int mount3_export_proc(void *opaque, rpc_op_t *rop)
     *reply = (struct nfs_exportnode*)calloc_or_die(1, sizeof(struct nfs_exportnode) + sizeof(struct nfs_groupnode));
     xdr_add_malloc(rop->xdrs, *reply);
     (*reply)->ex_dir = xdr_copy_string(rop->xdrs, self->parent->export_root);
-    (*reply)->ex_groups = (struct nfs_groupnode*)(reply+1);
+    (*reply)->ex_groups = (struct nfs_groupnode*)((*reply)+1);
     (*reply)->ex_groups->gr_name = xdr_copy_string(rop->xdrs, "127.0.0.1");
     (*reply)->ex_groups->gr_next = NULL;
     (*reply)->ex_next = NULL;
