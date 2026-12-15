@@ -184,6 +184,8 @@ struct rm_inode_t
                 send_ops(lists[i]);
             }
         }
+        if (parent->progress_cb && total_count > 0)
+            parent->progress_cb("removing_objects", total_done, total_count);
         if (parent->progress && total_count > 0 && total_done*1000/total_count != total_prev_pct)
         {
             fprintf(stderr, parent->color

@@ -29,6 +29,18 @@ struct cli_serve_conn_t
     std::string request_body;
     std::string response_type;
     std::function<bool(cli_result_t &)> action_cb;
+    // operation_id of the request, if it runs or waits for an operation
+    std::string operation_id;
+};
+
+// A command started with an operation_id: GET /operation reports its progress, and a request with the same
+// operation_id waits for it instead of running the command again.
+struct cli_serve_operation_t
+{
+    std::string phase;
+    uint64_t done = 0, total = 0;
+    // The request that runs the command and the ones that wait for it
+    std::vector<cli_serve_conn_t*> conns;
 };
 
 struct cli_serve_path_t
@@ -80,6 +92,7 @@ struct cli_serve_t
     std::vector<int> listen_fds;
     http_context_t *http_ctx = NULL;
     std::set<cli_serve_conn_t*> connections;
+    std::map<std::string, cli_serve_operation_t*> operations;
 
     int state = 0;
 
@@ -259,6 +272,12 @@ struct cli_serve_t
             if (text)
                 *text = "Not Found";
         }
+        else if (err == ESRCH)
+        {
+            code = 404;
+            if (text)
+                *text = "Not Found";
+        }
         else if (err == ENOSYS)
         {
             code = 405;
@@ -423,7 +442,7 @@ struct cli_serve_t
                 auto cmd_it = cmd_paths.find(uri[0]);
                 if (uri[0] == "")
                 {
-                    std::string text = "Supported APIs:\n\n- GET /openapi\n";
+                    std::string text = "Supported APIs:\n\n- GET /openapi\n- GET /operation?id=ID\n";
                     for (auto & pp: cmd_paths)
                     {
                         text += (pp.second.allow_get ? "- GET" : "- POST") + (" /" + pp.first) + "\n";
@@ -461,6 +480,13 @@ struct cli_serve_t
                         }
                     }
                 }
+                else if (uri[0] == "operation")
+                {
+                    if (use_perms && !conn->p->is_admin && !conn->p->user)
+                        conn->result = { .err = EACCES, .text = "Access denied" };
+                    else
+                        conn->result = operation_status(parse_uri_params(uri.size() > 1 ? uri[1] : "")["id"].string_value());
+                }
                 else if (cmd_it == cmd_paths.end())
                 {
                     conn->result = { .err = EOPNOTSUPP, .text = "unknown command: "+uri[0] };
@@ -493,8 +519,29 @@ struct cli_serve_t
                     else
                     {
                         cfg["command"] = json11::Json::array{cmd_it->second.cmd};
+                        conn->operation_id = cfg["operation_id"].string_value();
+                        cfg.erase("operation_id");
+                        auto op_it = conn->operation_id != "" ? operations.find(conn->operation_id) : operations.end();
+                        if (op_it != operations.end())
+                        {
+                            // The operation is running: wait for its result, running it twice could break it
+                            op_it->second->conns.push_back(conn);
+                            return;
+                        }
                         conn->p->parse_api_opts(cfg);
                         conn->action_cb = conn->p->start(cfg, conn->result);
+                        if (conn->action_cb && conn->operation_id != "")
+                        {
+                            auto op = new cli_serve_operation_t;
+                            op->conns.push_back(conn);
+                            operations[conn->operation_id] = op;
+                            conn->p->progress_cb = [op](const char *phase, uint64_t done, uint64_t total)
+                            {
+                                op->phase = phase;
+                                op->done = done;
+                                op->total = total;
+                            };
+                        }
                     }
                 }
             }
@@ -508,19 +555,51 @@ struct cli_serve_t
         }
         conn->p->loop_and_wait(conn->action_cb, [this, conn](const cli_result_t & r)
         {
-            conn->result = r;
-            conn->action_cb = NULL;
-            delete conn->p;
-            conn->p = NULL;
-            if (!conn->closed)
-                http_reply(conn->co, cli_http_response(conn));
-            else
+            std::vector<cli_serve_conn_t*> conns = { conn };
+            auto op_it = conn->operation_id != "" ? operations.find(conn->operation_id) : operations.end();
+            if (op_it != operations.end())
             {
-                connections.erase(conn);
-                http_destroy(conn->co);
-                delete conn;
+                conns = op_it->second->conns;
+                delete op_it->second;
+                operations.erase(op_it);
+            }
+            for (auto c: conns)
+            {
+                finish_request(c, r);
             }
         });
+    }
+
+    void finish_request(cli_serve_conn_t *conn, const cli_result_t & r)
+    {
+        conn->result = r;
+        conn->action_cb = NULL;
+        conn->operation_id = "";
+        delete conn->p;
+        conn->p = NULL;
+        if (!conn->closed)
+            http_reply(conn->co, cli_http_response(conn));
+        else
+        {
+            connections.erase(conn);
+            http_destroy(conn->co);
+            delete conn;
+        }
+    }
+
+    cli_result_t operation_status(const std::string & id)
+    {
+        auto op_it = operations.find(id);
+        if (op_it == operations.end())
+        {
+            return (cli_result_t){ .err = ESRCH, .text = "operation "+id+" is not running" };
+        }
+        return (cli_result_t){ .data = json11::Json::object {
+            { "id", id },
+            { "phase", op_it->second->phase },
+            { "done", op_it->second->done },
+            { "total", op_it->second->total },
+        } };
     }
 };
 

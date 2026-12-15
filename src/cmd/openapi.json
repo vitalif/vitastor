@@ -154,6 +154,24 @@
                 "412": { "$ref": "#/components/responses/PreconditionFailed" }
             }
         } },
+        "/operation": { "get": {
+            "summary": "Progress of a running operation",
+            "description": "Progress of the command started by a POST request with this operation_id, while it runs.",
+            "operationId": "operationGet",
+            "parameters": [ { "name": "id", "in": "query", "required": true, "schema": { "type": "string" }, "description": "operation_id of the request" } ],
+            "responses": {
+                "200": { "description": "Progress of the operation", "content": { "application/json": { "schema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string", "description": "operation_id" },
+                        "phase": { "type": "string", "description": "filtering_blocks, overwriting_blocks or removing_objects; empty before the first one" },
+                        "done": { "type": "integer", "format": "uint64", "description": "Units of the phase done" },
+                        "total": { "type": "integer", "format": "uint64", "description": "Units of the phase in total" }
+                    }
+                } } } },
+                "404": { "description": "No running operation with this ID" }
+            }
+        } },
         "/image/delete": { "post": {
             "summary": "Delete image(s)",
             "operationId": "imageDelete",
@@ -164,7 +182,8 @@
                     "properties": {
                         "names": { "type": "array", "items": { "type": "string" }, "description": "Exact image name list to delete" },
                         "writers_stopped": { "type": "boolean", "description": "Allow 'inverse' snapshot deletion optimisation" },
-                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" }
+                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" },
+                        "operation_id": { "type": "string", "description": "ID of the operation: GET /operation reports its progress, a request with the same ID waits for it instead of running it again" }
                     }
                 }, {
                     "type": "object",
@@ -172,7 +191,8 @@
                     "properties": {
                         "matching": { "type": "array", "items": { "type": "string" }, "description": "Glob image name patterns to delete" },
                         "writers_stopped": { "type": "boolean", "description": "Allow 'inverse' snapshot deletion optimisation" },
-                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" }
+                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" },
+                        "operation_id": { "type": "string", "description": "ID of the operation: GET /operation reports its progress, a request with the same ID waits for it instead of running it again" }
                     }
                 }, {
                     "type": "object",
@@ -181,7 +201,8 @@
                         "from": { "type": "string", "description": "Parent image in a parent-child sequence to delete" },
                         "to": { "type": "string", "description": "Child image in a parent-child sequence to delete" },
                         "writers_stopped": { "type": "boolean", "description": "Allow 'inverse' snapshot deletion optimisation" },
-                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" }
+                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" },
+                        "operation_id": { "type": "string", "description": "ID of the operation: GET /operation reports its progress, a request with the same ID waits for it instead of running it again" }
                     }
                 } ]
             } } } },

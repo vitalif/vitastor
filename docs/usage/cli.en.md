@@ -562,6 +562,14 @@ to be able to serve all requests.
 `vitastor-cli serve` exposes a full OpenAPI specification at `/openapi` endpoint.
 Start the server and check it out for the information about available API methods.
 
+A POST request may set `operation_id`, an ID the client chooses for the operation. While the command runs,
+`GET /operation?id=ID` returns its progress: `{"id", "phase", "done", "total"}`, where `phase` is
+`filtering_blocks` or `overwriting_blocks` of a merge, or `removing_objects` of a data removal, and `done` of
+`total` counts its units. The phase changes as the command goes; a command without these phases reports
+none. Once the command completes, the ID is unknown (404). Another request with the same `operation_id`
+does not run the command again while it runs: it waits for it and gets the same response. The ID only lives
+in the memory of the server.
+
 See also [Security in Vitastor](security.en.md) for the full picture of how authentication
 and authorization work.
 
