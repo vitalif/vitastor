@@ -299,7 +299,7 @@ resume_3:
 resume_2:
 resume_3:
             get_image_details();
-            if (parent->waiting > 0)
+            if (parent->waiting > 0 || state == 100)
                 return;
             if (!old_id)
             {

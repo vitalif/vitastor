@@ -41,4 +41,15 @@ names=$($VITASTOR_CLI ls --json | jq -r '[.[].name] | sort | join(" ")')
 [[ "$names" == "ghost@old newimg@snap1 newimg@snap2 otherimg" ]] || \
     format_error "Rename without --with-snapshots should keep snapshot names, got: $names"
 
+# A layer marked as deleted refuses new snapshots
+$VITASTOR_CLI modify otherimg --deleted 1
+r=0
+$VITASTOR_CLI snap-create otherimg@snap3 || r=$?
+if [[ $r != 2 ]]; then
+    format_error "snap-create on a deleted layer should fail with ENOENT (2), but exited with $r"
+fi
+names=$($VITASTOR_CLI ls --json | jq -r '[.[].name] | sort | join(" ")')
+[[ "$names" == "ghost@old newimg@snap1 newimg@snap2 otherimg" ]] || \
+    format_error "Refused snap-create should change nothing, got: $names"
+
 format_green OK
