@@ -497,6 +497,15 @@ uint64_t vitastor_c_inode_get_parent_id(void *handle)
     return watch->cfg.parent_id;
 }
 
+uint64_t vitastor_c_inode_get_parent_by_num(vitastor_c *client, uint64_t inode_num)
+{
+    auto & inode_config = client->cli->st_cli->inode_config;
+    auto inode_it = inode_config.find(inode_num);
+    if (inode_it == inode_config.end())
+        return 0;
+    return inode_it->second.parent_id;
+}
+
 char* vitastor_c_inode_get_meta(void *handle)
 {
     inode_watch_t *watch = (inode_watch_t*)handle;

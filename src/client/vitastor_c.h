@@ -79,6 +79,8 @@ void vitastor_c_close_watch(vitastor_c *client, void *handle);
 uint64_t vitastor_c_inode_get_size(void *handle);
 uint64_t vitastor_c_inode_get_num(void *handle);
 uint64_t vitastor_c_inode_get_parent_id(void *handle);
+// Parent of any inode known to the client: 0 if the inode has no parent or is unknown
+uint64_t vitastor_c_inode_get_parent_by_num(vitastor_c *client, uint64_t inode_num);
 char* vitastor_c_inode_get_meta(void *handle);
 uint64_t vitastor_c_inode_get_mod_revision(void *handle);
 uint32_t vitastor_c_inode_get_block_size(vitastor_c *client, uint64_t inode_num);
