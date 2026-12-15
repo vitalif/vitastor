@@ -380,6 +380,11 @@ void etcd_state_client_t::reset_pg_exists()
         }
     }
     seen_peers.clear();
+    unseen_inodes.clear();
+    for (auto & inode_item: inode_config)
+    {
+        unseen_inodes.insert(inode_item.first);
+    }
 }
 
 void etcd_state_client_t::clean_nonexistent_pgs()
@@ -437,6 +442,20 @@ void etcd_state_client_t::clean_nonexistent_pgs()
         });
     }
     seen_peers.clear();
+    std::set<inode_t> stale_inodes;
+    stale_inodes.swap(unseen_inodes);
+    for (auto stale_inode: stale_inodes)
+    {
+        if (this->log_level > 3)
+        {
+            fprintf(stderr, "Inode %u/%ju disappeared after reload, forgetting it\n", INODE_POOL(stale_inode), INODE_NO_POOL(stale_inode));
+        }
+        parse_state((etcd_kv_t){
+            .key = etcd_prefix+"/config/inode/"+std::to_string(INODE_POOL(stale_inode))+"/"+std::to_string(INODE_NO_POOL(stale_inode)),
+            // The loaded revision: a new one, so that cached permissions are dropped
+            .mod_revision = etcd_watch_revision_config,
+        });
+    }
 }
 
 void etcd_state_client_t::parse_state(const etcd_kv_t & kv)
@@ -867,6 +886,7 @@ void etcd_state_client_t::parse_state(const etcd_kv_t & kv)
         else
         {
             inode_num |= (pool_id << (64-POOL_ID_BITS));
+            this->unseen_inodes.erase(inode_num);
             auto it = this->inode_config.find(inode_num);
             if (it != this->inode_config.end() && it->second.name != "")
             {

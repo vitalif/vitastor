@@ -5891,6 +5891,38 @@ void test_primary_list_inverted_range()
     printf("test_primary_list_inverted_range passed\n");
 }
 
+// An inode removed while the etcd watch was down (its revision was compacted) must be forgotten on reload
+void test_load_pgs_forgets_removed_inodes()
+{
+    printf("test_load_pgs_forgets_removed_inodes\n");
+
+    osd_test_fixture_t f;
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "run_primary", false },
+    });
+    f.st_cli->set("/vitastor/config/inode/1/1", json11::Json::object { { "name", "a" }, { "owner", "u" } });
+    f.st_cli->set("/vitastor/config/inode/1/2", json11::Json::object { { "name", "b" }, { "owner", "u" } });
+    // Also a valid key of inode 3
+    f.st_cli->set("/vitastor/config/inode/1/03", json11::Json::object { { "name", "c" } });
+    auto user = f.st_cli->get_user("u");
+    // Twice: the second reload must also drop the permissions cached after the first one
+    for (uint64_t num = 1; num <= 2; num++)
+    {
+        assert(f.st_cli->check_image_perm(user, INODE_WITH_POOL(1, num), true));
+        // Removed from the store directly, so that the client gets no event
+        f.etcd_store.data.erase("/vitastor/config/inode/1/"+std::to_string(num));
+        f.etcd_store.mod_revision++;
+        f.st_cli->load_pgs();
+        assert(f.st_cli->inode_config.find(INODE_WITH_POOL(1, num)) == f.st_cli->inode_config.end());
+        assert(!f.st_cli->check_image_perm(user, INODE_WITH_POOL(1, num), true));
+        assert(f.st_cli->inode_config.find(INODE_WITH_POOL(1, 3)) != f.st_cli->inode_config.end());
+    }
+
+    printf("test_load_pgs_forgets_removed_inodes passed\n");
+}
+
 int main(int narg, char *args[])
 {
     test_load_global_config();
@@ -5981,5 +6013,6 @@ int main(int narg, char *args[])
     test_scrub_rearms_timer_for_later_pgs(false);
     test_scrub_rearms_timer_for_later_pgs(true);
     test_peering_waits_for_config_watch();
+    test_load_pgs_forgets_removed_inodes();
     return 0;
 }

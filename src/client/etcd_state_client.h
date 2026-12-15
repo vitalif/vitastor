@@ -143,6 +143,7 @@ protected:
     std::vector<http_url_t> etcd_name_urls;
     std::vector<inode_watch_t*> watches;
     std::set<osd_num_t> seen_peers;
+    std::set<inode_t> unseen_inodes;
     bool new_pg_config = false;
 
     void fatal_error(int errcode, const std::string & error);
