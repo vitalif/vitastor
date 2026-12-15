@@ -73,6 +73,7 @@ struct cli_serve_t
     bool log_body = false;
     bool stop = false;
     std::vector<std::string> bind_addresses;
+    std::string socket_path;
     int port = 0;
     int listen_backlog = 0;
     bool ssl = false;
@@ -96,9 +97,10 @@ struct cli_serve_t
             goto resume_2;
         else if (state == 100)
             return;
+        socket_path = options["socket"].string_value();
         if (options["bind_address"].is_string())
             bind_addresses = explode(" ", options["bind_address"].string_value(), true);
-        else
+        else if (socket_path == "")
             bind_addresses.push_back("127.0.0.1");
         port = options["port"].uint64_value();
         if (!port)
@@ -179,6 +181,16 @@ struct cli_serve_t
             });
             listen_fds.push_back(listen_fd);
         }
+        if (socket_path != "")
+        {
+            int listen_fd = create_and_bind_unix_socket(socket_path, listen_backlog);
+            fcntl(listen_fd, F_SETFL, fcntl(listen_fd, F_GETFL, 0) | O_NONBLOCK);
+            parent->epmgr->set_fd_handler(listen_fd, false, [this](int fd, int events)
+            {
+                accept_connections(fd);
+            });
+            listen_fds.push_back(listen_fd);
+        }
     resume_1:
         if (!stop)
         {
@@ -201,6 +213,10 @@ struct cli_serve_t
             http_context_destroy(http_ctx);
             http_ctx = NULL;
         }
+        if (socket_path != "")
+        {
+            unlink(socket_path.c_str());
+        }
         state = 100;
     }
 
@@ -218,8 +234,11 @@ struct cli_serve_t
             printf("[%s.%03ju] New connection %d from %s\n", format_datetime(ts.tv_sec).c_str(), (uint64_t)ts.tv_nsec/1000000,
                 peer_fd, peer_addr_str.c_str());
             fcntl(peer_fd, F_SETFL, fcntl(peer_fd, F_GETFL, 0) | O_NONBLOCK);
-            int one = 1;
-            setsockopt(peer_fd, SOL_TCP, TCP_NODELAY, &one, sizeof(one));
+            if (addr.ss_family != AF_UNIX)
+            {
+                int one = 1;
+                setsockopt(peer_fd, SOL_TCP, TCP_NODELAY, &one, sizeof(one));
+            }
             cli_serve_conn_t *conn = new cli_serve_conn_t;
             conn->peer_fd = peer_fd;
             conn->peer_addr = peer_addr_str;

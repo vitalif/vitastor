@@ -1,4 +1,6 @@
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -57,6 +59,12 @@ std::string addr_to_string(const sockaddr_storage &addr)
     {
         ok = !!inet_ntop(AF_INET6, &((sockaddr_in6*)&addr)->sin6_addr, peer_str, 256);
         port = ntohs(((sockaddr_in6*)&addr)->sin6_port);
+    }
+    else if (addr.ss_family == AF_UNIX)
+    {
+        // Peers of a listening unix socket are usually unnamed
+        const char *path = ((sockaddr_un*)&addr)->sun_path;
+        return std::string("unix:")+(path[0] ? path : "");
     }
     else
         throw std::runtime_error("Unknown address family "+std::to_string(addr.ss_family));
@@ -235,6 +243,50 @@ int create_and_bind_socket(std::string bind_address, int bind_port, int listen_b
         {
             *listening_port = bind_port;
         }
+    }
+
+    if (listen(listen_fd, listen_backlog ? listen_backlog : 128) < 0)
+    {
+        close(listen_fd);
+        throw std::runtime_error(std::string("listen: ") + strerror(errno));
+    }
+
+    return listen_fd;
+}
+
+int create_and_bind_unix_socket(std::string path, int listen_backlog)
+{
+    sockaddr_un addr = { .sun_family = AF_UNIX };
+    if (path == "" || path.size() >= sizeof(addr.sun_path))
+    {
+        throw std::runtime_error("unix socket path "+path+" is empty or too long");
+    }
+    memcpy(addr.sun_path, path.c_str(), path.size()+1);
+
+    // Remove the socket left by a previous run, but never a file of another type
+    struct stat st;
+    if (lstat(path.c_str(), &st) == 0)
+    {
+        if (!S_ISSOCK(st.st_mode))
+        {
+            throw std::runtime_error(path+" exists and is not a socket");
+        }
+        if (unlink(path.c_str()) < 0)
+        {
+            throw std::runtime_error("unlink "+path+": "+strerror(errno));
+        }
+    }
+
+    int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (listen_fd < 0)
+    {
+        throw std::runtime_error(std::string("socket: ") + strerror(errno));
+    }
+
+    if (bind(listen_fd, (sockaddr*)&addr, sizeof(addr)) < 0)
+    {
+        close(listen_fd);
+        throw std::runtime_error("bind "+path+": "+strerror(errno));
     }
 
     if (listen(listen_fd, listen_backlog ? listen_backlog : 128) < 0)
