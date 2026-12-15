@@ -129,3 +129,9 @@ add_executable(test_msgr_kdf EXCLUDE_FROM_ALL test_msgr_kdf.cpp)
 target_link_libraries(test_msgr_kdf vitastor_common)
 add_dependencies(build_tests test_msgr_kdf)
 add_test(NAME test_msgr_kdf COMMAND test_msgr_kdf)
+
+# test_msgr_handshake
+add_executable(test_msgr_handshake EXCLUDE_FROM_ALL test_msgr_handshake.cpp)
+target_link_libraries(test_msgr_handshake vitastor_common)
+add_dependencies(build_tests test_msgr_handshake)
+add_test(NAME test_msgr_handshake COMMAND test_msgr_handshake)

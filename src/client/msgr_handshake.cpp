@@ -601,8 +601,10 @@ bool msgr_handshake_t::verify_peer(const uint8_t *peer_cert_pem, size_t peer_cer
 ssize_t msgr_handshake_t::start_msg(uint8_t* src, size_t len, uint32_t expected_type)
 {
     size_t orig_len = len;
-    size_t to_buffer = (len < sizeof(msgr_handshake_hdr_t)-in_buf.size()
-        ? len : sizeof(msgr_handshake_hdr_t)-in_buf.size());
+    // The header may be complete already when the message arrives in several reads
+    size_t hdr_left = (in_buf.size() < sizeof(msgr_handshake_hdr_t)
+        ? sizeof(msgr_handshake_hdr_t)-in_buf.size() : 0);
+    size_t to_buffer = (len < hdr_left ? len : hdr_left);
     in_buf.insert(in_buf.end(), src, src+to_buffer);
     len -= to_buffer;
     src += to_buffer;
