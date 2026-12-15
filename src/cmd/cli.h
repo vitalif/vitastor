@@ -39,6 +39,9 @@ public:
     int log_level = 0;
     bool is_command_line = false;
     bool color = false;
+    // Receives the progress of a long command (merge, rm-data): its phase and units done of total.
+    // Unlike --progress, it does not print anything.
+    std::function<void(const char *phase, uint64_t done, uint64_t total)> progress_cb;
 
     std::shared_ptr<user_info_t> user; // for http mode
     bool is_admin = false;

@@ -286,6 +286,8 @@ struct snap_merger_t
                 check_if_full(*oit);
                 oit++;
                 processed++;
+                if (parent->progress_cb)
+                    parent->progress_cb("filtering_blocks", processed, to_process);
                 if (parent->progress && !(processed % 128))
                 {
                     fprintf(stderr, parent->color
@@ -345,6 +347,8 @@ struct snap_merger_t
             read_and_write(*oit);
             oit++;
             processed++;
+            if (parent->progress_cb)
+                parent->progress_cb("overwriting_blocks", processed, to_process);
             if (parent->progress && !(processed % 128))
             {
                 fprintf(stderr, parent->color
