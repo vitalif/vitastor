@@ -399,11 +399,13 @@ class VitastorAuthFilter
             }
             else
             {
-                // All keys in range must satisfy prefix
+                // All keys in range must satisfy prefix: only "<dir>/" to "<dir>0" is allowed
                 r.range_end = String(r.range_end);
                 if (r.key.length != r.range_end.length ||
                     r.key[r.key.length-1] != '/' ||
-                    r.range_end[r.range_end.length-1] != '0')
+                    r.range_end[r.range_end.length-1] != '0' ||
+                    r.key.substr(0, r.key.length-1) != r.range_end.substr(0, r.range_end.length-1) ||
+                    r.key.substr(0, this.prefix.length) !== this.prefix)
                 {
                     return false;
                 }
