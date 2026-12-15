@@ -1279,6 +1279,41 @@ void test_list_wait_active_timeout()
     printf("[ok] test_list_wait_active_timeout\n");
 }
 
+// A pool without PGs (not placed yet, or its PG configuration is invalid) has nothing to list.
+// The listing ended without calling back, and rm-data waited for it forever
+void test_list_pool_without_pgs()
+{
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int fd, bool wr, std::function<void(int, int)> callback){});
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, json11::Json::object{}, std::unique_ptr<etcd_state_client_t>(mock));
+    mock->set("/vitastor/config/pools", json11::Json::object {
+        { "1", json11::Json::object {
+            { "name", "hddpool" },
+            { "scheme", "replicated" },
+            { "pg_size", 2 },
+            { "pg_minsize", 1 },
+            { "pg_count", 3 },
+            { "failure_domain", "osd" },
+            { "immediate_commit", "all" },
+        } }
+    });
+    mock->resume();
+    int calls = 0, last_status = 0, last_left = -1;
+    cli->list_inode(INODE_WITH_POOL(1, 1), 0, 0, 1, [&](int status, int pgs_left, pg_num_t pg_num, std::set<object_id>&& objects)
+    {
+        calls++;
+        last_status = status;
+        last_left = pgs_left;
+    });
+    assert(calls == 1 && last_status == -EINVAL && last_left == 0);
+
+    delete cli;
+    delete tfd;
+    printf("[ok] test_list_pool_without_pgs\n");
+}
+
 // Data loss reproduction: dirty buffer re-flush after PG primary change.
 //
 // A write buffer is acknowledged by OSD 2 while OSD 2 is the PG primary.
@@ -1583,5 +1618,6 @@ int main(int narg, char *args[])
     test_sync_released_during_continue_ops();
     test_snapshot_over_nonexistent_pool();
     test_list_wait_active_timeout();
+    test_list_pool_without_pgs();
     return 0;
 }

@@ -117,7 +117,7 @@ bool cluster_client_t::restart_listing(inode_list_t* lst)
     // 2) abort listing if PG count changes during listing
     // 3) ideally, only talk to the primary OSD - this will be done separately
     // So first we add all PGs without checking their state
-    if (pool_it == st_cli->pool_config.end() ||
+    if (pool_it == st_cli->pool_config.end() || !pool_it->second.real_pg_count ||
         lst->real_pg_count != pool_it->second.real_pg_count)
     {
         for (auto pg: lst->pgs)
@@ -137,9 +137,9 @@ bool cluster_client_t::restart_listing(inode_list_t* lst)
             fprintf(stderr, "PG count in pool %u changed during listing\n", lst->pool_id);
         }
         lst->pgs.clear();
-        if (pool_it == st_cli->pool_config.end())
+        if (pool_it == st_cli->pool_config.end() || !pool_it->second.real_pg_count)
         {
-            // Unknown pool
+            // Unknown pool or no PGs: there is nothing to list, and no PG to call back from
             lst->callback(-EINVAL, 0, 0, std::set<object_id>());
             return false;
         }
