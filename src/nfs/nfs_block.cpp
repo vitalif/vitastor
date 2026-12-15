@@ -1191,9 +1191,10 @@ void block_fs_state_t::init(nfs_proxy_t *proxy, json11::Json cfg)
         .mod_rev = 0,
     };
     clock_gettime(CLOCK_REALTIME, &dir_info[""].mtime);
-    assert(proxy->cli->st_cli->on_inode_change_hook == NULL);
-    proxy->cli->st_cli->on_inode_change_hook = [this, proxy](inode_t changed_inode, bool removed)
+    proxy->cli->st_cli->on_inode_change_hook = [this, proxy, old_hook = proxy->cli->st_cli->on_inode_change_hook](inode_t changed_inode, bool removed)
     {
+        if (old_hook)
+            old_hook(changed_inode, removed);
         auto inode_cfg_it = proxy->cli->st_cli->inode_config.find(changed_inode);
         if (inode_cfg_it == proxy->cli->st_cli->inode_config.end())
         {
