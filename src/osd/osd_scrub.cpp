@@ -407,13 +407,22 @@ void osd_t::submit_scrub_subops(osd_op_t *cur_op)
     }
     if (!op_data->object_state)
     {
-        op_data->stripe_count = op_data->pg->pg_size;
-        op_data->stripes = (osd_rmw_stripe_t*)calloc_or_die(op_data->stripe_count, sizeof(osd_rmw_stripe_t));
+        op_data->stripe_count = 0;
         for (int i = 0; i < op_data->pg->pg_size; i++)
         {
-            op_data->stripes[i].osd_num = op_data->prev_set[i];
-            op_data->stripes[i].role = (op_data->pg->scheme == POOL_SCHEME_REPLICATED ? 0 : i);
-            op_data->stripes[i].read_end = bs_block_size;
+            if (op_data->prev_set[i] != 0)
+                op_data->stripe_count++;
+        }
+        op_data->stripes = (osd_rmw_stripe_t*)calloc_or_die(op_data->stripe_count, sizeof(osd_rmw_stripe_t));
+        for (int i = 0, stripe = 0; i < op_data->pg->pg_size; i++)
+        {
+            if (op_data->prev_set[i] != 0)
+            {
+                op_data->stripes[stripe].osd_num = op_data->prev_set[i];
+                op_data->stripes[stripe].role = (op_data->pg->scheme == POOL_SCHEME_REPLICATED ? 0 : i);
+                op_data->stripes[stripe].read_end = bs_block_size;
+                stripe++;
+            }
         }
     }
     else
@@ -422,14 +431,14 @@ void osd_t::submit_scrub_subops(osd_op_t *cur_op)
         for (auto & chunk: op_data->object_state->osd_set)
         {
             // Read all chunks except outdated
-            if (!(chunk.loc_bad & LOC_OUTDATED))
+            if (!(chunk.loc_bad & LOC_OUTDATED) && chunk.osd_num != 0)
                 op_data->stripe_count++;
         }
         op_data->stripes = (osd_rmw_stripe_t*)calloc_or_die(op_data->stripe_count, sizeof(osd_rmw_stripe_t));
         int i = 0;
         for (auto & chunk: op_data->object_state->osd_set)
         {
-            if (!(chunk.loc_bad & LOC_OUTDATED))
+            if (!(chunk.loc_bad & LOC_OUTDATED) && chunk.osd_num != 0)
             {
                 op_data->stripes[i].osd_num = chunk.osd_num;
                 op_data->stripes[i].role = chunk.role;

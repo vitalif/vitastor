@@ -384,6 +384,72 @@ void test_scrub_recalc_state_pin(bool to_clean)
     printf("test_scrub_recalc_state_pin(%s) passed\n", to_clean ? "clean" : "degraded");
 }
 
+// Scrub of a clean object on a degraded PG must only read the present roles.
+// Missing roles have osd_num 0 in cur_set and must not get a subop submitted to
+// OSD 0 (which never responds), otherwise scrub fails with -EPIPE.
+void test_scrub_degraded_clean_object()
+{
+    printf("test_scrub_degraded_clean_object\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    object_id oid = { .inode = inode, .stripe = 0 };
+    // Peer OSD 2 is absent, the object exists only on OSD 1
+    f.reply_local_list({ { oid, 1 } }, 1);
+    f.pump();
+
+    auto & pg = f.pg(1, 1);
+    assert(pg.state == (PG_ACTIVE | PG_DEGRADED | PG_LEFT_ON_DEAD));
+    assert(pg.cur_set.size() == 2 && pg.cur_set[0] == 1 && pg.cur_set[1] == 0);
+    assert(f.get_object_state(pg, oid) == NULL);
+    assert(pg.degraded_objects.find(oid) == pg.degraded_objects.end());
+
+    auto *scrub = new osd_op_t();
+    scrub->op_type = OSD_OP_IN;
+    scrub->client_id = 0;
+    scrub->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    scrub->req.rw.header.id = 2;
+    scrub->req.rw.header.opcode = OSD_OP_SCRUB;
+    scrub->req.rw.inode = inode;
+    scrub->req.rw.offset = 0;
+    scrub->req.rw.len = 0;
+    int scrub_retval = -1;
+    scrub->callback = [&scrub_retval](osd_op_t *op) {
+        scrub_retval = op->reply.hdr.retval;
+    };
+    f.exec(scrub);
+
+    // Only the existing local copy is read, no subop goes to OSD 0
+    assert(f.bs->queued.size() == 1);
+    assert(f.peer_take_opt(2, OSD_OP_SEC_READ) == NULL);
+    auto *local_read = f.bs->take(BS_OP_READ);
+    memset(local_read->buf, 0xab, local_read->len);
+    memset(local_read->bitmap, 0xff, 4);
+    local_read->retval = local_read->len;
+    local_read->version = 1;
+    local_read->callback(local_read);
+    f.ringloop->loop();
+
+    assert(scrub_retval == 0);
+    assert(pg.inflight == 0);
+    assert(pg.state == (PG_ACTIVE | PG_DEGRADED | PG_LEFT_ON_DEAD));
+    assert(pg.degraded_objects.empty());
+    assert(pg.inconsistent_objects.empty());
+    delete scrub;
+
+    printf("test_scrub_degraded_clean_object passed\n");
+}
+
 // Scrub of a misplaced object finds its extra copy outside the PG gone: the copy
 // is dropped, the object becomes clean and its pinned state goes away
 void test_scrub_drops_gone_misplaced_copy()
@@ -6116,6 +6182,7 @@ int main(int narg, char *args[])
     test_load_global_config();
     test_replicated_write();
     test_scrub_corruption_persists();
+    test_scrub_degraded_clean_object();
     test_scrub_drops_gone_misplaced_copy();
     test_scrub_recalc_state_pin(false);
     test_scrub_recalc_state_pin(true);
