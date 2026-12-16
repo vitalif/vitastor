@@ -143,3 +143,12 @@ add_executable(test_msgr_kdf EXCLUDE_FROM_ALL test_msgr_kdf.cpp)
 target_link_libraries(test_msgr_kdf vitastor_common)
 add_dependencies(build_tests test_msgr_kdf)
 add_test(NAME test_msgr_kdf COMMAND test_msgr_kdf)
+
+# test_xdr
+add_executable(test_xdr
+	EXCLUDE_FROM_ALL
+	test_xdr.cpp
+	../nfs/proto/xdr_impl.cpp
+)
+add_dependencies(build_tests test_xdr)
+add_test(NAME test_xdr COMMAND test_xdr)

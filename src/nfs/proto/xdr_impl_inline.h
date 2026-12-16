@@ -93,11 +93,9 @@ struct XDR
     std::vector<iovec> buf_list;
 };
 
-uint32_t inline len_pad4(uint32_t len)
+uint64_t inline len_pad4(uint32_t len)
 {
-    if (len > UINT32_MAX-3)
-        return UINT32_MAX;
-    return ((len+3)/4) * 4;
+    return ((uint64_t)len + 3) & ~(uint64_t)3;
 }
 
 inline int xdr_opaque(XDR *xdrs, void *data, uint32_t len)
@@ -108,12 +106,12 @@ inline int xdr_opaque(XDR *xdrs, void *data, uint32_t len)
     }
     if (xdrs->x_op == XDR_DECODE)
     {
-        uint32_t padded = len_pad4(len);
-        if (xdrs->avail < padded)
+        uint64_t padded = len_pad4(len);
+        if ((uint64_t)xdrs->avail < padded)
             return 0;
         memcpy(data, xdrs->buf, len);
         xdrs->buf += padded;
-        xdrs->avail -= padded;
+        xdrs->avail -= (unsigned)padded;
     }
     else
     {
@@ -134,6 +132,8 @@ inline int xdr_bytes(XDR *xdrs, xdr_string_t *data, uint32_t maxlen, bool rdma_c
         if (xdrs->avail < 4)
             return 0;
         uint32_t len = be32toh(*((uint32_t*)xdrs->buf));
+        if (len > maxlen)
+            return 0;
         if (rdma_chunk && xdrs->rdma && xdrs->rdma_chunk)
         {
             // Take (only a single) RDMA chunk from xdrs->rdma_chunk while decoding
@@ -143,13 +143,14 @@ inline int xdr_bytes(XDR *xdrs, xdr_string_t *data, uint32_t maxlen, bool rdma_c
             data->size = len;
             return 1;
         }
-        uint32_t padded = len_pad4(len);
-        if (xdrs->avail < 4+padded)
+        uint64_t padded = len_pad4(len);
+        uint64_t total = 4 + padded;
+        if ((uint64_t)xdrs->avail < total)
             return 0;
         data->size = len;
         data->data = (char*)(xdrs->buf+4);
-        xdrs->buf += 4+padded;
-        xdrs->avail -= 4+padded;
+        xdrs->buf += total;
+        xdrs->avail -= (unsigned)total;
     }
     else
     {
