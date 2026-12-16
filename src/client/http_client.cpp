@@ -1095,6 +1095,8 @@ bool http_co_t::handle_read()
                 tfd->clear_timer(timeout_id);
                 timeout_id = -1;
             }
+            // Start of a new request: drop headers/body left over from the previous one
+            parsed = {};
             state = HTTP_CO_REQ_HDR_RECEIVED;
             parse_http_headers(response, &parsed, true);
             if (ssl)
