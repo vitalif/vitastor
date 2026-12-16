@@ -664,7 +664,7 @@ protected:
         }
         ublk_params params = {
             .len = sizeof(ublk_params),
-            .types = UBLK_PARAM_TYPE_BASIC | ((attrs & UBLK_ATTR_READ_ONLY) || !delete_block ? 0 : UBLK_PARAM_TYPE_DISCARD),
+            .types = (uint32_t)(UBLK_PARAM_TYPE_BASIC | ((attrs & UBLK_ATTR_READ_ONLY) || !delete_block ? 0 : UBLK_PARAM_TYPE_DISCARD)),
             .basic = {
                 .attrs = attrs, // UBLK_ATTR_READ_ONLY | UBLK_ATTR_ROTATIONAL | UBLK_ATTR_VOLATILE_CACHE | UBLK_ATTR_FUA
                 .logical_bs_shift = phys_shift,
