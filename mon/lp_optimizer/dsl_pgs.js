@@ -108,9 +108,28 @@ function parse_level_indexes(level_index, level_sequence)
 // constant_id := /"([^"]+)"/
 //
 // Output: [ level, operator, value ][][]
+function parse_pg_dsl_ref(token, positions, pos)
+{
+    const n = Number(token);
+    if (!Number.isSafeInteger(n) || n < 0)
+    {
+        throw new Error('Level reference must be a positive integer (refs count from 1) at '+pos);
+    }
+    else if (!n)
+    {
+        throw new Error('Level reference cannot be 0 (refs count from 1) at '+pos);
+    }
+    else if (n >= positions.length)
+    {
+        // positions includes the current item, so only items before it are allowed
+        throw new Error('Forward references are forbidden at '+pos);
+    }
+    return n;
+}
+
 function parse_pg_dsl(text)
 {
-    const tokens = [ ...text.matchAll(/\w+|!=|\?=|[>=\(\),\n]|"([^\"]+)"/g) ].map(t => [ t[0], t.index ]);
+    const tokens = [ ...text.matchAll(/\w+|!=|\?=|[>=\-\(\),\n]|"([^\"]+)"/g) ].map(t => [ t[0], t.index ]);
     let positions = [ [] ];
     let rules = positions[0];
     for (let i = 0; i < tokens.length; )
@@ -175,16 +194,7 @@ function parse_pg_dsl(text)
                     }
                     else if (/^\d+$/.exec(tokens[i][0]))
                     {
-                        const n = 0|tokens[i][0];
-                        if (!n)
-                        {
-                            throw new Error('Level reference cannot be 0 (refs count from 1) at '+tokens[i][1]);
-                        }
-                        else if (n > positions.length)
-                        {
-                            throw new Error('Forward references are forbidden at '+tokens[i][1]);
-                        }
-                        rule[2].push(n);
+                        rule[2].push(parse_pg_dsl_ref(tokens[i][0], positions, tokens[i][1]));
                         i++;
                     }
                     else if (!/^\w/.exec(tokens[i][0]))
@@ -204,15 +214,7 @@ function parse_pg_dsl(text)
             }
             else
             {
-                rule[2] = 0|rule[2];
-                if (!rule[2])
-                {
-                    throw new Error('Level reference cannot be 0 (refs count from 1) at '+tokens[i-1][1]);
-                }
-                else if (rule[2] > positions.length)
-                {
-                    throw new Error('Forward references are forbidden at '+tokens[i-1][1]);
-                }
+                rule[2] = parse_pg_dsl_ref(rule[2], positions, tokens[i-1][1]);
             }
             rules.push(rule);
         }
