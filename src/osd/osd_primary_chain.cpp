@@ -627,7 +627,8 @@ void osd_t::send_chained_read_results(pg_t *pg, osd_op_t *cur_op)
     uint64_t sent = 0;
     uint32_t prev_pos = 0, pos = 0;
     bool prev_set = false;
-    uint32_t prev = (uint32_t)((cur_op->req.rw.offset - op_data->oid.stripe) / bs_bitmap_granularity);
+    uint32_t start = (uint32_t)((cur_op->req.rw.offset - op_data->oid.stripe) / bs_bitmap_granularity);
+    uint32_t prev = start;
     uint32_t end = prev + (uint32_t)(cur_op->req.rw.len/bs_bitmap_granularity);
     uint32_t cur = prev;
     while (cur <= end)
@@ -642,12 +643,13 @@ void osd_t::send_chained_read_results(pg_t *pg, osd_op_t *cur_op)
                 {
                     if (op_data->chain_info)
                     {
+                        uint32_t rel_cur = cur - start;
                         if (key_index_bytes == 1)
-                            ((uint8_t*)op_data->chain_info)[cur] = pos;
+                            ((uint8_t*)op_data->chain_info)[rel_cur] = pos;
                         else if (key_index_bytes == 2)
-                            ((uint16_t*)op_data->chain_info)[cur] = pos;
+                            ((uint16_t*)op_data->chain_info)[rel_cur] = pos;
                         else
-                            ((uint32_t*)op_data->chain_info)[cur] = pos;
+                            ((uint32_t*)op_data->chain_info)[rel_cur] = pos;
                     }
                     break;
                 }

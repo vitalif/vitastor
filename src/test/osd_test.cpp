@@ -1825,6 +1825,83 @@ void test_chained_read_large_chain_info()
     printf("test_chained_read_large_chain_info passed\n");
 }
 
+// chain_info entries are request-relative, so a chained read starting in the
+// middle of a parity stripe must write chain_info from index 0, not from the
+// absolute stripe bit index (which shifted entries and wrote past the allocation).
+void test_chained_read_chain_info_relative_offset()
+{
+    printf("test_chained_read_chain_info_relative_offset\n");
+    for (int ctr = 0; ctr < 2; ctr++)
+    {
+        osd_test_fixture_t f;
+        f.configure_replicated_pool(1, 2, 1, 1, { { 1, 2 } });
+        inode_t child = INODE_WITH_POOL(1, 2), parent = INODE_WITH_POOL(1, 3);
+        f.st_cli->set("/vitastor/config/inode/1/2", json11::Json::object {
+            { "name", "child" }, { "parent_id", 3 },
+        }, 1);
+        f.st_cli->set("/vitastor/config/inode/1/3", json11::Json::object {
+            { "name", "parent" },
+        }, 1);
+        f.start(json11::Json::object {
+            { "osd_num", 1 }, { "etcd_address", "127.0.0.1:2379" },
+            { "immediate_commit", "all" },
+            { "block_size", 131072 }, { "bitmap_granularity", 4096 },
+            { "no_recovery", true },
+        });
+        f.connect_peer(2);
+        f.complete_peering_empty();
+        assert(f.pg(1, 1).state == PG_ACTIVE);
+
+        // First 4K block (bit 1) and last 4K block of the stripe (bit 31)
+        uint64_t offset = ctr == 0 ? 4096 : 126976;
+        object_id parent_oid = { .inode = parent, .stripe = 0 };
+        f.bs->bitmaps[parent_oid] = std::vector<uint8_t>(4, 0);
+        if (offset == 4096)
+            f.bs->bitmaps[parent_oid][0] = 0x02;
+        else
+            f.bs->bitmaps[parent_oid][3] = 0x80;
+
+        auto *read_op = new osd_op_t();
+        read_op->op_type = OSD_OP_IN;
+        read_op->client_id = 0;
+        read_op->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+        read_op->req.rw.header.id = 1;
+        read_op->req.rw.header.opcode = OSD_OP_READ;
+        read_op->req.rw.inode = child;
+        read_op->req.rw.offset = offset;
+        read_op->req.rw.len = 4096;
+        read_op->req.rw.meta_revision = f.st_cli->inode_config.at(child).mod_revision;
+        read_op->req.rw.flags = OSD_OP_RETURN_CHAIN;
+        int read_retval = -1;
+        uint32_t bitmap_len = 0;
+        read_op->callback = [&](osd_op_t *op)
+        {
+            read_retval = op->reply.hdr.retval;
+            bitmap_len = op->reply.rw.bitmap_len;
+        };
+        f.exec(read_op);
+
+        auto *bs_read = f.bs->take(BS_OP_READ);
+        assert(bs_read->oid.inode == parent && bs_read->oid.stripe == 0);
+        assert(bs_read->offset == offset && bs_read->len == 4096);
+        memset(bs_read->buf, 0xAA, bs_read->len);
+        bs_read->version = 1;
+        bs_read->retval = bs_read->len;
+        bs_read->callback(bs_read);
+
+        assert(read_retval == 4096);
+        assert(bitmap_len == 5);
+        assert(read_op->bitmap_buf);
+        // 4-byte bitmap + 1-byte request-relative chain_info naming layer 1 (parent)
+        assert(((uint8_t*)read_op->bitmap_buf)[4] == 1);
+        assert(read_op->iov.count == 1);
+        assert(read_op->iov.buf[0].iov_len == 4096);
+        assert(memcheck((uint8_t*)read_op->iov.buf[0].iov_base, 0xAA, 4096));
+        delete read_op;
+    }
+    printf("test_chained_read_chain_info_relative_offset passed\n");
+}
+
 // The parent object's recovery finishes while a chained read of it is in flight, so the PG
 // becomes PG_ACTIVE, and then the local copy keeps answering -EIO. The read must mark that
 // copy corrupted and read the good one, not retry the same copy forever
@@ -6305,6 +6382,7 @@ int main(int narg, char *args[])
     test_pg_epoch_base_is_reported_epoch();
     test_pg_epoch_bump_above_reported_epoch();
     test_chained_read_large_chain_info();
+    test_chained_read_chain_info_relative_offset();
     test_chained_read_eio_after_recovery_finishes();
     test_chained_read_through_incomplete_parent();
     test_primary_list_inverted_range();
