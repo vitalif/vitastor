@@ -2523,6 +2523,125 @@ static void test_tombstone()
     }
 }
 
+// Limited listing pages end at the last returned stable object. Filtering
+// unstable and tombstone entries for such a page must neither drop in-page
+// tombstones nor relabel unstable entries as tombstones when unstable entries
+// beyond the page are cut.
+static void test_list_limit_tombstone()
+{
+    printf("\n-- test_list_limit_tombstone\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    test.init();
+    assert(!test.bs->reshard_start(1, 1, 0x20000, 0));
+
+    object_id oid_tomb = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    object_id oid_unstable_in = { .inode = INODE_WITH_POOL(1, 1), .stripe = 128*1024 };
+    object_id oid_stable_1 = { .inode = INODE_WITH_POOL(1, 1), .stripe = 256*1024 };
+    object_id oid_stable_2 = { .inode = INODE_WITH_POOL(1, 1), .stripe = 384*1024 };
+    object_id oid_unstable_out = { .inode = INODE_WITH_POOL(1, 1), .stripe = 512*1024 };
+
+    blockstore_op_t op;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xaa, 4096);
+
+    auto write_stable = [&](object_id oid)
+    {
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = oid;
+        op.version = 1;
+        op.offset = 0;
+        op.len = 4096;
+        test.exec_op(&op, false);
+        assert(op.retval == 4096);
+    };
+    auto write_unstable = [&](object_id oid)
+    {
+        op.opcode = BS_OP_WRITE;
+        op.oid = oid;
+        op.version = 1;
+        op.offset = 0;
+        op.len = 4096;
+        test.exec_op(&op, false);
+        assert(op.retval == 4096);
+    };
+
+    // Versioned tombstone below the page ends
+    write_stable(oid_tomb);
+    op.opcode = BS_OP_TOMBSTONE;
+    op.oid = oid_tomb;
+    op.version = 0;
+    op.offset = 0;
+    op.len = 0;
+    test.exec_op(&op, false);
+    assert(op.retval == 0 && op.version == 2);
+    // Unstable-only object below the page ends
+    write_unstable(oid_unstable_in);
+    // Two stable objects - limit 1 and limit 2 pages end here
+    write_stable(oid_stable_1);
+    write_stable(oid_stable_2);
+    // Unstable-only object beyond both page ends
+    write_unstable(oid_unstable_out);
+    free(op.buf);
+    op.buf = NULL;
+
+    auto do_list = [&](uint32_t limit, int64_t &retval, uint64_t &stable, uint64_t &tomb, obj_ver_id **lst)
+    {
+        blockstore_op_t lop;
+        lop.opcode = BS_OP_LIST;
+        lop.min_oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+        lop.max_oid = { .inode = INODE_WITH_POOL(1, 1000), .stripe = 0 };
+        lop.pg_alignment = 128*1024;
+        lop.pg_count = 1;
+        lop.pg_number = 0;
+        lop.list_stable_limit = limit;
+        test.exec_op(&lop, false);
+        assert(lop.retval >= 0);
+        retval = lop.retval;
+        stable = (uint64_t)lop.version;
+        tomb = lop.tombstone_count;
+        *lst = (obj_ver_id*)lop.buf;
+    };
+
+    int64_t retval;
+    uint64_t stable, tomb;
+    obj_ver_id *lst = NULL;
+
+    // Limit 1: page ends at oid_stable_1. oid_unstable_in and oid_tomb are
+    // below it and must be returned, oid_unstable_out is beyond and cut.
+    do_list(1, retval, stable, tomb, &lst);
+    assert(retval == 3 && stable == 1 && tomb == 1);
+    assert((lst[0] == (obj_ver_id){ .oid = oid_stable_1, .version = 1 }));
+    assert((lst[1] == (obj_ver_id){ .oid = oid_unstable_in, .version = 1 }));
+    assert((lst[2] == (obj_ver_id){ .oid = oid_tomb, .version = 2 }));
+    free(lst);
+
+    // Limit 2: page ends at oid_stable_2. Same in-page unstable and tombstone,
+    // oid_unstable_out is still beyond the page.
+    do_list(2, retval, stable, tomb, &lst);
+    assert(retval == 4 && stable == 2 && tomb == 1);
+    assert((lst[0] == (obj_ver_id){ .oid = oid_stable_1, .version = 1 }));
+    assert((lst[1] == (obj_ver_id){ .oid = oid_stable_2, .version = 1 }));
+    assert((lst[2] == (obj_ver_id){ .oid = oid_unstable_in, .version = 1 }));
+    assert((lst[3] == (obj_ver_id){ .oid = oid_tomb, .version = 2 }));
+    free(lst);
+
+    // Limit 3 covers all stable objects: every entry is returned, with the
+    // tombstone in the trailing tombstone section.
+    do_list(3, retval, stable, tomb, &lst);
+    assert(retval == 5 && stable == 2 && tomb == 1);
+    assert((lst[0] == (obj_ver_id){ .oid = oid_stable_1, .version = 1 }));
+    assert((lst[1] == (obj_ver_id){ .oid = oid_stable_2, .version = 1 }));
+    bool in_ok = (lst[2] == (obj_ver_id){ .oid = oid_unstable_in, .version = 1 }) &&
+        (lst[3] == (obj_ver_id){ .oid = oid_unstable_out, .version = 1 });
+    bool out_ok = (lst[2] == (obj_ver_id){ .oid = oid_unstable_out, .version = 1 }) &&
+        (lst[3] == (obj_ver_id){ .oid = oid_unstable_in, .version = 1 });
+    assert(in_ok || out_ok);
+    assert((lst[4] == (obj_ver_id){ .oid = oid_tomb, .version = 2 }));
+    free(lst);
+}
+
 // A read that fails with an I/O error has to return that error. Checksums of the buffer
 // that the failed read didn't fill must not be verified and turn it into -EDOM
 static void test_read_error_is_not_edom()
@@ -2893,6 +3012,7 @@ int main(int narg, char *args[])
     test_no_intent_over_unwritten_compaction();
     test_big_write_after_redirect_intent();
     test_tombstone();
+    test_list_limit_tombstone();
     test_read_error_is_not_edom();
     test_intent_write_during_inflight_read(4096);
     test_intent_write_during_inflight_read(16384);

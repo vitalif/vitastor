@@ -381,19 +381,25 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
             // Layout is [stable][unstable][tombstones]
             // Return unstable and tombstone versions only up to the last stable object
             object_id last_oid = result[op->list_stable_limit-1].oid;
-            size_t kept = 0;
+            // Compact kept unstable and tombstone entries in place right after
+            // the last stable entry. Read from the original section offsets:
+            // compacting unstable entries must not shift the tombstone source.
+            size_t unstable_start = stable_count;
+            size_t tombstone_start = stable_count + unstable_count;
+            size_t out = op->list_stable_limit;
             for (size_t i = 0; i < unstable_count; i++)
             {
-                if (!(last_oid < result[stable_count+i].oid))
-                    result[op->list_stable_limit + kept++] = result[stable_count+i];
+                if (!(last_oid < result[unstable_start+i].oid))
+                    result[out++] = result[unstable_start+i];
             }
-            unstable_count = kept;
+            size_t kept_unstable = out - op->list_stable_limit;
             for (size_t i = 0; i < tombstone_count; i++)
             {
-                if (!(last_oid < result[stable_count+unstable_count+i].oid))
-                    result[op->list_stable_limit + kept++] = result[stable_count+unstable_count+i];
+                if (!(last_oid < result[tombstone_start+i].oid))
+                    result[out++] = result[tombstone_start+i];
             }
-            tombstone_count = kept - unstable_count;
+            unstable_count = kept_unstable;
+            tombstone_count = out - op->list_stable_limit - kept_unstable;
             stable_count = op->list_stable_limit;
         }
     }
