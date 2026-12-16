@@ -1047,6 +1047,133 @@ void test_ec33_chain_read_phantom_bitmap_source()
     printf("test_ec33_chain_read_phantom_bitmap_source passed\n");
 }
 
+// A write that commits after the chained read has taken its bitmap snapshot but before
+// the data reads reach the blockstore changes the object's bitmap: dequeue_read() answers
+// the CURRENT bitmap through the bmp_buf the OSD passes down, and that buffer used to alias
+// op_data->snapshot_bitmaps - the very map the composition walks. The reply then walks the
+// new bitmap over ranges computed from the old one, so a buffer offset goes out of its
+// window (the int minus uint32_t difference wraps to ~4GB) and the OSD dies on the wild
+// pointer while sending the reply.
+// The child object has piece 1, the parent has piece 0. A concurrent full-object write
+// to the child flips the child bitmap to 'all pieces' exactly between the bitmap snapshot
+// and the read reaching the blockstore. The reply must still be composed from the snapshot:
+// parent piece 0, child piece 1, zeros beyond.
+void test_chained_read_bitmap_mutation_during_read()
+{
+    printf("test_chained_read_bitmap_mutation_during_read\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.st_cli->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "child" },
+        { "parent_id", 3 },
+    }, 1);
+    f.st_cli->set("/vitastor/config/inode/1/3", json11::Json::object {
+        { "name", "parent" },
+    }, 1);
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+
+    inode_t child_inode = INODE_WITH_POOL(1, 2);
+    inode_t parent_inode = INODE_WITH_POOL(1, 3);
+    f.connect_peer(2);
+    f.reply_local_list({ { { child_inode, 0 }, 1 }, { { parent_inode, 0 }, 1 } }, 2);
+    f.reply_peer_list(2, { { { child_inode, 0 }, 1 }, { { parent_inode, 0 }, 1 } }, 2);
+    f.pump();
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+
+    // The snapshot: child has piece 1, parent has piece 0
+    f.bs->bitmaps[(object_id){ child_inode, 0 }] = { 0x02, 0, 0, 0 };
+    f.bs->bitmaps[(object_id){ parent_inode, 0 }] = { 0x01, 0, 0, 0 };
+
+    auto *read_op = new osd_op_t();
+    read_op->op_type = OSD_OP_IN;
+    read_op->client_id = 0;
+    read_op->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    read_op->req.rw.header.id = 1;
+    read_op->req.rw.header.opcode = OSD_OP_READ;
+    read_op->req.rw.inode = child_inode;
+    read_op->req.rw.offset = 0;
+    read_op->req.rw.len = 128*1024;
+    // The inode revision the client saw: that makes it a chained read
+    read_op->req.rw.meta_revision = 1;
+    int read_retval = -1;
+    read_op->callback = [&](osd_op_t *op) { read_retval = op->reply.hdr.retval; };
+    f.exec(read_op);
+
+    auto bs_read = [&](inode_t ino)
+    {
+        for (auto it = f.bs->queued.begin(); it != f.bs->queued.end(); ++it)
+        {
+            if ((*it)->opcode == BS_OP_READ && (*it)->oid.inode == ino)
+            {
+                auto *op = *it;
+                f.bs->queued.erase(it);
+                return op;
+            }
+        }
+        assert(false);
+        return (blockstore_op_t*)NULL;
+    };
+
+    // The child read must cover exactly piece 1 and the parent read piece 0
+    auto *child_read = bs_read(child_inode);
+    assert(child_read->offset == 4096 && child_read->len == 4096);
+    auto *parent_read = bs_read(parent_inode);
+    assert(parent_read->offset == 0 && parent_read->len == 4096);
+
+    memset(child_read->buf, 0xBB, child_read->len);
+    memset(parent_read->buf, 0xAA, parent_read->len);
+
+    // A full-object write to the child committed between the bitmap snapshot and
+    // dequeue_read(): the blockstore answers the NEW child bitmap in the subop bitmap buffer
+    memset(child_read->bitmap, 0xFF, f.bitmap_size());
+    child_read->version = 1;
+    child_read->retval = child_read->len;
+    child_read->callback(child_read);
+    parent_read->version = 1;
+    parent_read->retval = parent_read->len;
+    parent_read->callback(parent_read);
+
+    assert(read_retval == (int)read_op->req.rw.len);
+    // The reply bitmap is the OR of the snapshot bitmaps
+    assert(*(uint32_t*)read_op->bitmap_buf == 0x03);
+
+    // Compose the reply: every data segment must come from the chained-read buffer
+    uint8_t *rbuf = (uint8_t*)read_op->buf;
+    std::vector<uint8_t> reply(read_op->req.rw.len, 0);
+    size_t pos = 0;
+    for (int i = 0; i < read_op->iov.count; i++)
+    {
+        uint8_t *base = (uint8_t*)read_op->iov.buf[i].iov_base;
+        size_t len = read_op->iov.buf[i].iov_len;
+        assert(pos + len <= reply.size());
+        if (!f.is_zero_buffer(base))
+        {
+            // Two 4096-byte pieces were read, so the buffer is exactly 2x4096 bytes.
+            // A wild pointer (a negative offset wrapped through uint32_t) fails here
+            assert(base >= rbuf && base + len <= rbuf + 2*4096);
+            memcpy(reply.data()+pos, base, len);
+        }
+        pos += len;
+    }
+    assert(pos == read_op->req.rw.len);
+    std::vector<uint8_t> expected(read_op->req.rw.len, 0);
+    memset(expected.data(), 0xAA, 4096);
+    memset(expected.data()+4096, 0xBB, 4096);
+    assert(memcmp(reply.data(), expected.data(), reply.size()) == 0);
+
+    delete read_op;
+    printf("test_chained_read_bitmap_mutation_during_read passed\n");
+}
+
 // A chain element that is a recorded deletion must be skipped by chained
 // reads: no bitmap request and no data request may be sent for it, and the
 // read must complete with zeros instead of touching a (possibly lagging and
@@ -5938,6 +6065,7 @@ int main(int narg, char *args[])
     test_ec33_chain_read_phantom_bitmap_source();
     test_ec33_chain_read_parent_tombstone();
     test_chained_read_eio_retry();
+    test_chained_read_bitmap_mutation_during_read();
     test_chained_read_enoent_races_parent_delete(false);
     test_chained_read_enoent_races_parent_delete(true);
     test_ec_degraded_read_retry_resets_parity();

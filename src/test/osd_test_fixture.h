@@ -607,4 +607,8 @@ struct osd_test_fixture_t
 
     uint64_t scrub_nearest_ts() { return osd->scrub_nearest_ts; }
     int scrub_timer_id() { return osd->scrub_timer_id; }
+
+    // Reply composition tests need to tell the read buffer apart from the OSD's zero padding
+    uint32_t bitmap_size() { return osd->clean_entry_bitmap_size; }
+    bool is_zero_buffer(void *p) { return p == osd->zero_buffer; }
 };

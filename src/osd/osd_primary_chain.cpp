@@ -423,10 +423,14 @@ int osd_t::submit_chained_read_requests(pg_t *pg, osd_op_t *cur_op)
         // FIXME: Allocate only <chain_reads.size()> instead of <chain_size> stripes
         // (but it's slightly harder to handle in send_chained_read_results())
         + sizeof(osd_rmw_stripe_t) * stripe_count * op_data->chain_size
+        + clean_entry_bitmap_size * stripe_count * op_data->chain_size
     );
     osd_rmw_stripe_t *chain_stripes = (osd_rmw_stripe_t*)(
         (uint8_t*)op_data->chain_reads + sizeof(osd_chain_read_t) * op_data->chain_read_count
     );
+    // Temporary buffer to not overwrite the original bitmaps used for chain construction
+    uint8_t *current_bitmaps = (uint8_t*)chain_stripes +
+        sizeof(osd_rmw_stripe_t) * stripe_count * op_data->chain_size;
     // Now process each subrequest as a separate read, including reconstruction if needed
     // Prepare reads
     int n_subops = 0;
@@ -503,7 +507,7 @@ int osd_t::submit_chained_read_requests(pg_t *pg, osd_op_t *cur_op)
             if (stripes[role].read_end > 0)
             {
                 stripes[role].read_buf = cur_buf;
-                stripes[role].bmp_buf = (uint8_t*)op_data->snapshot_bitmaps + (chain_reads[cri].chain_pos*stripe_count + role)*clean_entry_bitmap_size;
+                stripes[role].bmp_buf = current_bitmaps + (chain_reads[cri].chain_pos*stripe_count + role)*clean_entry_bitmap_size;
                 cur_buf = (uint8_t*)cur_buf + stripes[role].read_end - stripes[role].read_start;
             }
         }
