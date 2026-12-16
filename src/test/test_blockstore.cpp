@@ -2979,6 +2979,189 @@ static void test_intent_write_during_compaction(bool perfect)
     free(rd.buf);
 }
 
+// Stale version writes must be rejected instead of replacing newer data, on all
+// heap write entry paths: full-block big write, redirect intent and direct big intent
+static void test_stale_version_writes()
+{
+    printf("\n-- test_stale_version_writes\n");
+
+    object_id oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    uint32_t block_size = 128*1024;
+    std::vector<uint8_t> read_buf(block_size);
+
+    // 1) Full-block stable write with disable_data_fsync=1 -> add_big_write
+    {
+        bs_test_t test;
+        test.default_cfg();
+        test.config["disable_data_fsync"] = "1";
+        test.config["immediate_commit"] = "all";
+        test.init();
+        block_size = test.bs->dsk.data_block_size;
+
+        blockstore_op_t op = {};
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = oid;
+        op.version = 5;
+        op.offset = 0;
+        op.len = block_size;
+        op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+        memset(op.buf, 0xAA, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == (int)block_size);
+        assert(test.bs->heap->read_entry(oid)->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE));
+
+        op.version = 3;
+        memset(op.buf, 0xBB, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == -EINVAL);
+        auto head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 5 && head->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE));
+
+        blockstore_op_t rd = {};
+        rd.opcode = BS_OP_READ;
+        rd.oid = oid;
+        rd.version = UINT64_MAX;
+        rd.offset = 0;
+        rd.len = block_size;
+        rd.buf = read_buf.data();
+        memset(rd.buf, 0xCC, block_size);
+        test.exec_op(&rd, false);
+        assert(rd.retval == (int)block_size && rd.version == 5);
+        assert(memcheck(rd.buf, 0xAA, block_size));
+
+        // A newer write still succeeds after the rejected one
+        op.version = 6;
+        memset(op.buf, 0xCC, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == (int)block_size);
+        head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 6);
+        rd.version = UINT64_MAX;
+        test.exec_op(&rd, false);
+        assert(rd.retval == (int)block_size && rd.version == 6);
+        assert(memcheck(rd.buf, 0xCC, block_size));
+        free(op.buf);
+    }
+
+    // 2) Full-block stable write with disable_data_fsync=0 -> add_redirect_intent
+    {
+        bs_test_t test;
+        test.default_cfg();
+        test.config["disable_data_fsync"] = "0";
+        test.config["immediate_commit"] = "none";
+        test.init();
+        block_size = test.bs->dsk.data_block_size;
+
+        blockstore_op_t op = {};
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = oid;
+        op.version = 5;
+        op.offset = 0;
+        op.len = block_size;
+        op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+        memset(op.buf, 0xAA, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == (int)block_size);
+        assert(test.bs->heap->read_entry(oid)->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+
+        op.version = 3;
+        memset(op.buf, 0xBB, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == -EINVAL);
+        auto head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 5 && head->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+
+        blockstore_op_t rd = {};
+        rd.opcode = BS_OP_READ;
+        rd.oid = oid;
+        rd.version = UINT64_MAX;
+        rd.offset = 0;
+        rd.len = block_size;
+        rd.buf = read_buf.data();
+        memset(rd.buf, 0xCC, block_size);
+        test.exec_op(&rd, false);
+        assert(rd.retval == (int)block_size && rd.version == 5);
+        assert(memcheck(rd.buf, 0xAA, block_size));
+
+        op.version = 6;
+        memset(op.buf, 0xCC, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == (int)block_size);
+        head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 6);
+        rd.version = UINT64_MAX;
+        test.exec_op(&rd, false);
+        assert(rd.retval == (int)block_size && rd.version == 6);
+        assert(memcheck(rd.buf, 0xCC, block_size));
+        free(op.buf);
+    }
+
+    // 3) Direct intent write with disabled metadata fsync -> add_big_intent
+    {
+        bs_test_t test;
+        test.default_cfg();
+        test.config["disable_data_fsync"] = "1";
+        test.config["immediate_commit"] = "all";
+        test.init();
+        block_size = test.bs->dsk.data_block_size;
+
+        blockstore_op_t op = {};
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = oid;
+        op.version = 5;
+        op.offset = 0;
+        op.len = block_size;
+        op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+        memset(op.buf, 0xAA, block_size);
+        test.exec_op(&op, false);
+        assert(op.retval == (int)block_size);
+        assert(test.bs->heap->read_entry(oid)->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE));
+
+        op.version = 3;
+        op.offset = 4096;
+        op.len = 4096;
+        memset(op.buf, 0xBB, 4096);
+        test.exec_op(&op, false);
+        assert(op.retval == -EINVAL);
+        auto head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 5 && head->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE));
+
+        blockstore_op_t rd = {};
+        rd.opcode = BS_OP_READ;
+        rd.oid = oid;
+        rd.version = UINT64_MAX;
+        rd.offset = 0;
+        rd.len = block_size;
+        rd.buf = read_buf.data();
+        memset(rd.buf, 0xCC, block_size);
+        test.exec_op(&rd, false);
+        assert(rd.retval == (int)block_size && rd.version == 5);
+        assert(memcheck(rd.buf, 0xAA, block_size));
+
+        // A newer direct intent write is accepted and updates the data
+        op.version = 6;
+        memset(op.buf, 0xDD, 4096);
+        test.exec_op(&op, false);
+        assert(op.retval == 4096);
+        head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 6 && head->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+        // A stale intent over the big intent head is rejected too
+        op.version = 4;
+        memset(op.buf, 0xEE, 4096);
+        test.exec_op(&op, false);
+        assert(op.retval == -EINVAL);
+        head = test.bs->heap->read_entry(oid);
+        assert(head && head->version == 6 && head->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+        rd.version = UINT64_MAX;
+        test.exec_op(&rd, false);
+        assert(rd.retval == (int)block_size && rd.version == 6);
+        assert(memcheck(rd.buf, 0xAA, 4096));
+        assert(memcheck(rd.buf+4096, 0xDD, 4096));
+        assert(memcheck(rd.buf+8192, 0xAA, block_size-8192));
+        free(op.buf);
+    }
+}
+
 int main(int narg, char *args[])
 {
     test_simple();
@@ -3019,5 +3202,6 @@ int main(int narg, char *args[])
     test_intent_write_during_inflight_read(0);
     test_intent_write_during_compaction(true);
     test_intent_write_during_compaction(false);
+    test_stale_version_writes();
     return 0;
 }

@@ -1913,7 +1913,8 @@ int blockstore_heap_t::add_small_write(object_id oid, heap_entry_t **obj_ptr, ui
 int blockstore_heap_t::add_big_write(object_id oid, heap_entry_t *old_head, bool stable, uint64_t version,
     uint32_t offset, uint32_t len, uint64_t location, uint8_t *bitmap, uint8_t *data, uint32_t *modified_block)
 {
-    if (stable && old_head && !(old_head->entry_type & BS_HEAP_STABLE))
+    if ((old_head && old_head->version > version) ||
+        (stable && old_head && !(old_head->entry_type & BS_HEAP_STABLE)))
     {
         return EINVAL;
     }
@@ -1943,9 +1944,14 @@ int blockstore_heap_t::add_big_write(object_id oid, heap_entry_t *old_head, bool
 int blockstore_heap_t::add_redirect_intent(object_id oid, heap_entry_t **obj_ptr, uint64_t version,
     uint32_t offset, uint32_t len, uint64_t location, uint8_t *bitmap, uint8_t *data, uint32_t *modified_block)
 {
+    auto obj = *obj_ptr;
+    if (obj && obj->version > version)
+    {
+        return EINVAL;
+    }
     uint32_t wr_size = get_big_intent_entry_size();
     // Big-redirect intents, just like regular big writes, are written after writing data so they don't require explicit_complete
-    return add_entry(wr_size, *obj_ptr, modified_block, false, false, false, [&](heap_entry_t *wr)
+    return add_entry(wr_size, obj, modified_block, false, false, false, [&](heap_entry_t *wr)
     {
         wr->entry_type = BS_HEAP_BIG_INTENT|BS_HEAP_STABLE;
         wr->inode = oid.inode;
@@ -1972,10 +1978,10 @@ int blockstore_heap_t::add_big_intent(object_id oid, heap_entry_t **obj_ptr, uin
     uint32_t offset, uint32_t len, uint8_t *bitmap, uint8_t *data, uint8_t *checksums, uint32_t *modified_block)
 {
     auto obj = *obj_ptr;
-    if (!obj ||
-        obj->entry_type != (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE) &&
-        obj->entry_type != (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE) ||
-        dsk->csum_block_size > dsk->bitmap_granularity && !checksums)
+    if (!obj || obj->version > version ||
+        (obj->entry_type != (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE) &&
+        obj->entry_type != (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE)) ||
+        (dsk->csum_block_size > dsk->bitmap_granularity && !checksums))
     {
         return EINVAL;
     }

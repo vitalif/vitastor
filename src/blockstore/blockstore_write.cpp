@@ -270,6 +270,12 @@ enospc:
             assert(res != EAGAIN);
             if (res == ENOSPC)
                 goto enospc;
+            if (res == EINVAL)
+            {
+                op->retval = -EINVAL;
+                FINISH_OP(op);
+                return 2;
+            }
             assert(res == 0);
             PRIV(op)->lsn = obj->lsn;
         }
@@ -288,6 +294,12 @@ enospc:
             BS_SUBMIT_CHECK_PLACEMENT(res, obj->lsn);
             if (res == ENOSPC)
                 goto enospc;
+            if (res == EINVAL)
+            {
+                op->retval = -EINVAL;
+                FINISH_OP(op);
+                return 2;
+            }
             assert(res == 0);
             PRIV(op)->lsn = obj->lsn;
         }
@@ -322,6 +334,12 @@ enospc:
         BS_SUBMIT_CHECK_PLACEMENT(res, obj->lsn);
         if (res == ENOSPC)
             goto enospc;
+        if (res == EINVAL)
+        {
+            op->retval = -EINVAL;
+            FINISH_OP(op);
+            return 2;
+        }
         assert(res == 0);
         PRIV(op)->lsn = obj->lsn;
         prepare_meta_block_write(PRIV(op)->modified_block);
@@ -459,6 +477,14 @@ resume_4:
             PRIV(op)->wait_detail = heap->get_compacted_count();
             flusher->request_trim();
             return 0;
+        }
+        if (res == EINVAL)
+        {
+            heap->free_data(op->oid.inode, PRIV(op)->location);
+            write_iodepth--;
+            op->retval = -EINVAL;
+            FINISH_OP(op);
+            return 2;
         }
         assert(res == 0);
         prepare_meta_block_write(PRIV(op)->modified_block);

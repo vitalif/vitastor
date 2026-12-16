@@ -3773,7 +3773,7 @@ void test_start_double_claim_reuse()
         heap.start_block_write(mblock);
         heap.complete_block_write(mblock);
 
-        _test_big_write(heap, dsk, 1, 0x20000, 1, 0, true, 0, 0, buffer_area.data(), 1);
+        _test_big_write(heap, dsk, 1, 0x20000, 3, 0, true, 0, 0, buffer_area.data(), 1);
     }
 
     // Persist
@@ -3803,6 +3803,101 @@ void test_start_double_claim_reuse()
     }
 
     printf("OK test_start_double_claim_reuse\n");
+}
+
+void test_stale_version(bool csum)
+{
+    blockstore_disk_t dsk;
+    _test_init(dsk, csum);
+    std::vector<uint8_t> buffer_area(dsk.journal_device_size);
+    memset(buffer_area.data(), 0xaa, 4096);
+    blockstore_heap_t heap(&dsk, buffer_area.data());
+    heap.finish_recheck();
+
+    uint8_t ext_bitmap[dsk.clean_entry_bitmap_size];
+    memset(ext_bitmap, 0xff, dsk.clean_entry_bitmap_size);
+
+    // Big write: a stale version must not become the new head
+    {
+        object_id oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+        _test_big_write(heap, dsk, 1, 0, 5, 0, true, 0, 0, buffer_area.data(), UINT32_MAX);
+        heap.use_data(oid.inode, 0x20000);
+        uint32_t mblock = 999999;
+        int res = heap.add_big_write(oid, _test_obj(heap, 1), true, 3, 0, dsk.data_block_size,
+            0x20000, ext_bitmap, buffer_area.data(), &mblock);
+        assert(res == EINVAL);
+        heap_entry_t *obj = _test_obj(heap, 1);
+        assert(obj->version == 5);
+        assert(obj->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE));
+        assert(obj->big_location(&heap) == 0);
+        assert(count_writes(heap, obj) == 1);
+        heap.free_data(oid.inode, 0x20000);
+        // A newer version is still accepted
+        _test_big_write(heap, dsk, 1, 0, 7, 0x20000, true, 0, 0, buffer_area.data(), UINT32_MAX);
+        obj = _test_obj(heap, 1);
+        assert(obj->version == 7);
+        assert(count_writes(heap, obj) == 2);
+    }
+
+    // Redirect intent: initial write over an absent object still works, stale version is rejected
+    {
+        object_id oid = { .inode = INODE_WITH_POOL(1, 2), .stripe = 0 };
+        _test_redirect_intent(heap, dsk, 2, 0, 5, 0x40000, true, 0, dsk.data_block_size, buffer_area.data(), UINT32_MAX);
+        heap_entry_t *obj = _test_obj(heap, 2);
+        assert(obj->version == 5);
+        assert(obj->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+        assert(count_writes(heap, obj) == 1);
+        heap.use_data(oid.inode, 0x60000);
+        uint32_t mblock = 999999;
+        int res = heap.add_redirect_intent(oid, &obj, 3, 0, dsk.data_block_size,
+            0x60000, ext_bitmap, buffer_area.data(), &mblock);
+        assert(res == EINVAL);
+        assert(obj->version == 5);
+        obj = _test_obj(heap, 2);
+        assert(obj->version == 5);
+        assert(obj->big_location(&heap) == 0x40000);
+        assert(count_writes(heap, obj) == 1);
+        heap.free_data(oid.inode, 0x60000);
+        // A newer version is still accepted
+        _test_redirect_intent(heap, dsk, 2, 0, 7, 0x60000, true, 0, dsk.data_block_size, buffer_area.data(), UINT32_MAX);
+        obj = _test_obj(heap, 2);
+        assert(obj->version == 7);
+        assert(count_writes(heap, obj) == 2);
+    }
+
+    // Big intent: stale version must not replace either a big write or a big intent head
+    {
+        object_id oid = { .inode = INODE_WITH_POOL(1, 3), .stripe = 0 };
+        _test_big_write(heap, dsk, 3, 0, 5, 0x80000, true, 0, 0, buffer_area.data(), UINT32_MAX);
+        heap_entry_t *obj = _test_obj(heap, 3);
+        uint32_t mblock = 999999;
+        int res = heap.add_big_intent(oid, &obj, 3, 32768, 4096, ext_bitmap, buffer_area.data(), NULL, &mblock);
+        assert(res == EINVAL);
+        obj = _test_obj(heap, 3);
+        assert(obj->version == 5);
+        assert(obj->entry_type == (BS_HEAP_BIG_WRITE|BS_HEAP_STABLE));
+        assert(count_writes(heap, obj) == 1);
+        // A newer intent is accepted
+        res = heap.add_big_intent(oid, &obj, 6, 32768, 4096, ext_bitmap, buffer_area.data(), NULL, &mblock);
+        assert(res == 0);
+        heap.start_block_write(mblock);
+        heap.complete_block_write(mblock);
+        heap.complete_lsn_write(obj->lsn);
+        obj = _test_obj(heap, 3);
+        assert(obj->version == 6);
+        assert(obj->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+        assert(count_writes(heap, obj) == 2);
+        // A stale intent over the big intent head is rejected too
+        res = heap.add_big_intent(oid, &obj, 4, 32768, 4096, ext_bitmap, buffer_area.data(), NULL, &mblock);
+        assert(res == EINVAL);
+        assert(obj->version == 6);
+        obj = _test_obj(heap, 3);
+        assert(obj->version == 6);
+        assert(obj->entry_type == (BS_HEAP_BIG_INTENT|BS_HEAP_STABLE));
+        assert(count_writes(heap, obj) == 2);
+    }
+
+    printf("OK test_stale_version %s\n", csum ? "csum" : "no_csum");
 }
 
 // FIXME: Add a test for big_intent, incl. explicit_complete with big_intent over big_write over deletion over big_write :)
@@ -3858,5 +3953,7 @@ int main(int narg, char *args[])
     test_postpone_load();
     test_big_padded_csum();
     test_start_double_claim_reuse();
+    test_stale_version(false);
+    test_stale_version(true);
     return 0;
 }
