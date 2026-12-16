@@ -949,10 +949,28 @@ static void vitastor_refresh_filename(BlockDriverState *bs)
 }
 #endif
 
+// Return the image's pool bitmap granularity. Vitastor requires all I/O
+// offsets and lengths to be aligned to it, so it has to be advertised to the
+// block layer as request alignment and reported as the allocation granularity.
+static uint32_t vitastor_get_bitmap_granularity(BlockDriverState *bs)
+{
+    VitastorClient *client = bs->opaque;
+    uint32_t granularity = 0;
+    if (client->proxy)
+    {
+        qemu_mutex_lock(&client->mutex);
+        uint64_t inode = client->watch ? vitastor_c_inode_get_num(client->watch) : client->inode;
+        if (inode)
+            granularity = vitastor_c_inode_get_bitmap_granularity(client->proxy, inode);
+        qemu_mutex_unlock(&client->mutex);
+    }
+    return granularity ? granularity : 4096;
+}
+
 #if QEMU_VERSION_MAJOR >= 3 || QEMU_VERSION_MAJOR == 2 && QEMU_VERSION_MINOR > 2
 static int vitastor_probe_blocksizes(BlockDriverState *bs, BlockSizes *bsz)
 {
-    bsz->phys = 4096;
+    bsz->phys = MAX(vitastor_get_bitmap_granularity(bs), 4096);
     bsz->log = 512;
     return 0;
 }
@@ -1017,7 +1035,7 @@ static int coroutine_fn vitastor_co_truncate(BlockDriverState *bs, int64_t offse
 
 static int vitastor_get_info(BlockDriverState *bs, BlockDriverInfo *bdi)
 {
-    bdi->cluster_size = 4096;
+    bdi->cluster_size = vitastor_get_bitmap_granularity(bs);
     return 0;
 }
 
@@ -1033,11 +1051,12 @@ static void vitastor_refresh_limits(BlockDriverState *bs, Error **errp)
 static int vitastor_refresh_limits(BlockDriverState *bs)
 #endif
 {
-    bs->bl.request_alignment = 4096;
+    uint32_t granularity = vitastor_get_bitmap_granularity(bs);
+    bs->bl.request_alignment = granularity;
 #if QEMU_VERSION_MAJOR >= 3 || QEMU_VERSION_MAJOR == 2 && QEMU_VERSION_MINOR > 3
-    bs->bl.min_mem_alignment = 4096;
+    bs->bl.min_mem_alignment = granularity;
 #endif
-    bs->bl.opt_mem_alignment = 4096;
+    bs->bl.opt_mem_alignment = granularity;
 #if QEMU_VERSION_MAJOR < 2 || QEMU_VERSION_MAJOR == 2 && QEMU_VERSION_MINOR == 0
     return 0;
 #endif
