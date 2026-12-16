@@ -6050,6 +6050,67 @@ void test_load_pgs_forgets_removed_inodes()
     printf("test_load_pgs_forgets_removed_inodes passed\n");
 }
 
+// A request whose offset is near UINT64_MAX can wrap when offset+len is
+// computed in uint64. For an EC 3+1 pool (stripe size 384 KiB) this request
+// starts 4 KiB before the end of its stripe and wraps to a small value, so the
+// old bounds check passed and split_stripes clamped it to a 4 KiB slice while
+// the reply/write kept the full length. It must be rejected with -EINVAL.
+// The same wrapping check applies to a replicated pool's single 128 KiB stripe.
+void test_primary_rw_range_overflow()
+{
+    printf("test_primary_rw_range_overflow\n");
+
+    auto check_range = [](osd_test_fixture_t &f, uint64_t offset, uint64_t len)
+    {
+        inode_t inode = INODE_WITH_POOL(1, 1);
+        for (uint64_t opcode: { (uint64_t)OSD_OP_READ, (uint64_t)OSD_OP_WRITE })
+        {
+            auto *op = make_self_rw(opcode, inode, offset, len);
+            if (opcode == OSD_OP_WRITE)
+                op->buf = malloc(len);
+            int retval = 0;
+            op->callback = [&retval](osd_op_t *op) { retval = op->reply.hdr.retval; };
+            f.exec(op);
+            assert(retval == -EINVAL);
+            assert(f.pg(1, 1).inflight == 0);
+            delete op;
+        }
+    };
+
+    osd_test_fixture_t f;
+    f.configure_ec_pool(/*data_chunks*/ 3, /*parity_chunks*/ 1, /*primary_osd*/ 1);
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.connect_peer(2);
+    f.connect_peer(3);
+    f.connect_peer(4);
+    f.complete_peering_empty();
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+    check_range(f, 0xfffffffffffbf000ULL, 0x42000);
+
+    osd_test_fixture_t rf;
+    rf.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    rf.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    rf.connect_peer(2);
+    rf.complete_peering_empty();
+    assert(rf.pg(1, 1).state == PG_ACTIVE);
+    check_range(rf, 0xfffffffffffdf000ULL, 0x22000);
+
+    printf("test_primary_rw_range_overflow passed\n");
+}
+
 int main(int narg, char *args[])
 {
     test_load_global_config();
@@ -6142,5 +6203,6 @@ int main(int narg, char *args[])
     test_scrub_rearms_timer_for_later_pgs(true);
     test_peering_waits_for_config_watch();
     test_load_pgs_forgets_removed_inodes();
+    test_primary_rw_range_overflow();
     return 0;
 }

@@ -64,7 +64,10 @@ bool osd_t::prepare_primary_rw(osd_op_t *cur_op)
         finish_op(cur_op, -EPIPE);
         return false;
     }
-    if ((cur_op->req.rw.offset + cur_op->req.rw.len) > (oid.stripe + pg_block_size) ||
+    // Check against the stripe start: offset+len and stripe+pg_block_size can
+    // both wrap around for offsets near UINT64_MAX
+    uint64_t rel_offset = cur_op->req.rw.offset - oid.stripe;
+    if (rel_offset >= pg_block_size || cur_op->req.rw.len > pg_block_size - rel_offset ||
         (cur_op->req.rw.offset % bs_bitmap_granularity) != 0 ||
         (cur_op->req.rw.len % bs_bitmap_granularity) != 0)
     {
