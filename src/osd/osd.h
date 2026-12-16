@@ -372,6 +372,7 @@ class osd_t
 
     // scrub
     void scrub_list(pool_pg_num_t pg_id, osd_num_t role_osd, object_id min_oid);
+    void clear_scrub_list();
     int pick_next_scrub(object_id & next_oid);
     void submit_scrub_op(object_id oid);
     bool continue_scrub();

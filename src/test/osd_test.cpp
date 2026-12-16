@@ -2849,6 +2849,84 @@ void test_peering_sends_replies_before_calc()
     printf("test_peering_sends_replies_before_calc passed\n");
 }
 
+// Complete the local and peer reads of the currently in-flight scrub object
+// with matching data so that scrub finishes it and moves on.
+static void complete_scrub_object_reads(osd_test_fixture_t &f)
+{
+    auto *local = f.bs->take(BS_OP_READ);
+    memset(local->buf, 0xab, local->len);
+    if (local->bitmap)
+        memset(local->bitmap, 0xff, 4);
+    local->retval = local->len;
+    local->version = 1;
+    local->callback(local);
+    auto *peer = f.peer_take(2, OSD_OP_SEC_READ);
+    memset(peer->iov.buf[0].iov_base, 0xab, peer->iov.buf[0].iov_len);
+    if (peer->bitmap)
+        memset(peer->bitmap, 0xff, 4);
+    peer->reply.sec_rw.attr_len = 4;
+    peer->reply.sec_rw.version = 1;
+    f.peer_complete(peer, peer->req.sec_rw.len);
+}
+
+// Two PGs due for scrub at the same time: finishing the first PG must not
+// leave scrub_list_pos pointing past the end of the second PG's list, or
+// its objects are silently skipped and the PG is marked scrubbed.
+void test_scrub_two_pgs_does_not_skip_objects()
+{
+    printf("test_scrub_two_pgs_does_not_skip_objects\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 2,
+        { { 1, 2 }, { 1, 2 } });
+    timespec tv;
+    clock_gettime(CLOCK_REALTIME, &tv);
+    uint64_t due = tv.tv_sec - 10;
+    f.st_cli->set("/vitastor/pg/history/1/1", json11::Json::object {
+        { "next_scrub", (double)due },
+    });
+    f.st_cli->set("/vitastor/pg/history/1/2", json11::Json::object {
+        { "next_scrub", (double)due },
+    });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "auto_scrub", false },
+        { "scrub_interval", "30d" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.connect_peer(2);
+    f.complete_peering_empty();
+    assert(f.pg(1, 1).state & PG_ACTIVE);
+    assert(f.pg(1, 2).state & PG_ACTIVE);
+    assert(f.bs->queued.size() == 1);
+
+    inode_t ino = INODE_WITH_POOL(1, 1);
+    std::vector<obj_ver_id> objs1;
+    for (int i = 0; i < 3; i++)
+        objs1.push_back((obj_ver_id){ .oid = { .inode = ino, .stripe = (uint64_t)i*131072 }, .version = 1 });
+    f.reply_local_list(objs1, objs1.size());
+    for (int i = 0; i < 3; i++)
+        complete_scrub_object_reads(f);
+    assert(!(f.pg(1, 1).state & PG_SCRUBBING));
+    assert(f.pg(1, 1).next_scrub == 0);
+
+    // PG 2 listing is now queued; its single object must actually be scrubbed
+    assert(f.bs->queued.size() == 1);
+    std::vector<obj_ver_id> objs2;
+    objs2.push_back((obj_ver_id){ .oid = { .inode = ino, .stripe = 0 }, .version = 1 });
+    f.reply_local_list(objs2, objs2.size());
+    assert(f.bs->queued.size() == 1);
+    assert(f.bs->queued[0]->opcode == BS_OP_READ);
+    complete_scrub_object_reads(f);
+    assert(!(f.pg(1, 2).state & PG_SCRUBBING));
+    assert(f.pg(1, 2).next_scrub == 0);
+
+    printf("test_scrub_two_pgs_does_not_skip_objects passed\n");
+}
+
 // Regression test: when one PG finishes scrubbing while other active PGs on the
 // same OSD have later next_scrub timestamps, pick_next_scrub() must re-arm the
 // global scrub timer for the earliest remaining PG instead of leaving
@@ -6266,6 +6344,7 @@ int main(int narg, char *args[])
     test_peering_yields_after_repeer();
     test_peering_yields_between_pgs();
     test_peering_sends_replies_before_calc();
+    test_scrub_two_pgs_does_not_skip_objects();
     test_scrub_rearms_timer_for_later_pgs(false);
     test_scrub_rearms_timer_for_later_pgs(true);
     test_peering_waits_for_config_watch();

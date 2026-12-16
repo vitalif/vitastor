@@ -3,6 +3,14 @@
 
 #include "osd_primary.h"
 
+void osd_t::clear_scrub_list()
+{
+    if (scrub_cur_list.buf)
+        free(scrub_cur_list.buf);
+    scrub_cur_list = {};
+    scrub_list_pos = 0;
+}
+
 void osd_t::scrub_list(pool_pg_num_t pg_id, osd_num_t role_osd, object_id min_oid)
 {
     pool_id_t pool_id = pg_id.pool_id;
@@ -47,6 +55,7 @@ void osd_t::scrub_list(pool_pg_num_t pg_id, osd_num_t role_osd, object_id min_oi
                 .stable_count = op->bs_op->version,
                 .tombstone_count = op->bs_op->tombstone_count,
             };
+            scrub_list_pos = 0;
             delete op->bs_op;
             op->bs_op = NULL;
             delete op;
@@ -93,6 +102,7 @@ void osd_t::scrub_list(pool_pg_num_t pg_id, osd_num_t role_osd, object_id min_oi
                 .stable_count = op->reply.sec_list.stable_count,
                 .tombstone_count = op->reply.sec_list.tombstone_count,
             };
+            scrub_list_pos = 0;
             // set op->buf to NULL so it doesn't get freed
             op->buf = NULL;
             delete op;
@@ -107,12 +117,8 @@ int osd_t::pick_next_scrub(object_id & next_oid)
 {
     if (!pgs.size())
     {
-        if (scrub_cur_list.buf)
-        {
-            free(scrub_cur_list.buf);
-            scrub_cur_list = {};
-            scrub_last_pg = {};
-        }
+        clear_scrub_list();
+        scrub_last_pg = {};
         return 0;
     }
     if (scrub_list_op)
@@ -186,12 +192,7 @@ int osd_t::pick_next_scrub(object_id & next_oid)
                     pg_it->second.state = pg_it->second.state | PG_SCRUBBING;
                     report_pg_state(pg_it->second);
                 }
-                if (scrub_cur_list.buf)
-                {
-                    free(scrub_cur_list.buf);
-                    scrub_cur_list = {};
-                    scrub_list_pos = 0;
-                }
+                clear_scrub_list();
                 scrub_last_pg = pg_it->first;
                 scrub_list(pg_it->first, scrub_osd, scrub_last_oid);
                 return 1;
@@ -205,11 +206,7 @@ int osd_t::pick_next_scrub(object_id & next_oid)
                 report_pg_state(pg_it->second);
             }
             // The list is definitely not needed anymore
-            if (scrub_cur_list.buf)
-            {
-                free(scrub_cur_list.buf);
-                scrub_cur_list = {};
-            }
+            clear_scrub_list();
         }
         else if ((pg_it->second.state & PG_ACTIVE) && pg_it->second.next_scrub > tv_now.tv_sec)
         {
@@ -303,9 +300,7 @@ bool osd_t::continue_scrub()
     if (no_scrub)
     {
         // Return false = no more scrub work to do
-        if (scrub_cur_list.buf)
-            free(scrub_cur_list.buf);
-        scrub_cur_list = {};
+        clear_scrub_list();
         scrub_last_pg = {};
         scrub_nearest_ts = 0;
         if (scrub_timer_id >= 0)
