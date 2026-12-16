@@ -625,17 +625,17 @@ void osd_t::send_chained_read_results(pg_t *pg, osd_op_t *cur_op)
     }
     // And finally compose the result
     uint64_t sent = 0;
-    int prev_pos = 0, pos = 0;
+    uint32_t prev_pos = 0, pos = 0;
     bool prev_set = false;
-    int prev = (cur_op->req.rw.offset - op_data->oid.stripe) / bs_bitmap_granularity;
-    int end = prev + cur_op->req.rw.len/bs_bitmap_granularity;
-    int cur = prev;
+    uint32_t prev = (uint32_t)((cur_op->req.rw.offset - op_data->oid.stripe) / bs_bitmap_granularity);
+    uint32_t end = prev + (uint32_t)(cur_op->req.rw.len/bs_bitmap_granularity);
+    uint32_t cur = prev;
     while (cur <= end)
     {
         bool has_bit = false;
         if (cur < end)
         {
-            for (pos = 0; pos < op_data->chain_size; pos++)
+            for (pos = 0; pos < (uint32_t)op_data->chain_size; pos++)
             {
                 has_bit = (((uint8_t*)op_data->snapshot_bitmaps)[pos*stripe_count*clean_entry_bitmap_size + cur/8] >> (cur%8)) & 1;
                 if (has_bit)
@@ -674,12 +674,13 @@ void osd_t::send_chained_read_results(pg_t *pg, osd_op_t *cur_op)
                     osd_rmw_stripe_t *stripes = chain_stripes + prev_pos*stripe_count;
                     while (cur > prev)
                     {
-                        int role = prev*bs_bitmap_granularity/bs_block_size;
-                        int role_start = prev*bs_bitmap_granularity - role*bs_block_size;
-                        int role_end = cur*bs_bitmap_granularity - role*bs_block_size;
+                        uint32_t role = prev*bs_bitmap_granularity/bs_block_size;
+                        uint32_t role_start = prev*bs_bitmap_granularity - role*bs_block_size;
+                        uint32_t role_end = cur*bs_bitmap_granularity - role*bs_block_size;
                         if (role_end > bs_block_size)
                             role_end = bs_block_size;
                         assert(stripes[role].read_buf);
+                        assert(role_start >= stripes[role].read_start && role_end <= stripes[role].read_end);
                         cur_op->iov.push_back(
                             (uint8_t*)stripes[role].read_buf + (role_start - stripes[role].read_start),
                             role_end - role_start
