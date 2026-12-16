@@ -7,6 +7,7 @@
 #include "cli.h"
 #include "cluster_client.h"
 #include "str_util.h"
+#include "json_util.h"
 
 struct pool_remover_t
 {
@@ -220,7 +221,7 @@ std::function<bool(cli_result_t &)> cli_tool_t::start_pool_rm(json11::Json cfg)
         pool_remover->pool_name = pool_remover->pool_id ? "" : cfg["pool_name"].as_string();
     }
 
-    pool_remover->force = !cfg["force"].is_null();
+    pool_remover->force = json_is_true(cfg["force"]);
 
     return [pool_remover](cli_result_t & result)
     {
