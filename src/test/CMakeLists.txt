@@ -42,6 +42,20 @@ add_dependencies(build_tests test_msgr_stop)
 add_test(NAME test_msgr_stop COMMAND test_msgr_stop)
 set_tests_properties(test_msgr_stop PROPERTIES SKIP_RETURN_CODE 77)
 
+# test_msgr_peer_config
+add_executable(test_msgr_peer_config
+	EXCLUDE_FROM_ALL
+	test_msgr_peer_config.cpp
+)
+target_link_libraries(test_msgr_peer_config
+	vitastor_net
+	${LIBURING_LIBRARIES}
+	${IBVERBS_LIBRARIES}
+	${RDMACM_LIBRARIES}
+)
+add_dependencies(build_tests test_msgr_peer_config)
+add_test(NAME test_msgr_peer_config COMMAND test_msgr_peer_config)
+
 # test_http_client
 add_executable(test_http_client
 	EXCLUDE_FROM_ALL

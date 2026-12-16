@@ -1,0 +1,111 @@
+// Copyright (c) Vitaliy Filippov, 2019+
+// License: VNPL-1.1 or GNU GPL-2.0+ (see README.md for details)
+
+// A malformed or mismatched SHOW_CONFIG reply must not be accepted as an OSD peer,
+// even if check_config_hook accepts configs with missing fields. Run: test_msgr_peer_config
+
+#undef NDEBUG
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <string>
+#include <functional>
+
+#include "messenger.h"
+#include "osd_ops.h"
+#include "timerfd_manager.h"
+
+struct test_messenger_t : public osd_messenger_t
+{
+    void send_peer_config(osd_client_t *cl)
+    {
+        check_peer_config(cl);
+    }
+};
+
+static std::string valid_config(uint64_t osd_num, uint64_t protocol_version)
+{
+    return json11::Json(json11::Json::object {
+        { "osd_num", osd_num },
+        { "protocol_version", protocol_version },
+        { "block_size", 4096 },
+        { "bitmap_granularity", 4096 },
+        { "immediate_commit", "all" },
+        { "features", json11::Json::object { { "pg_locks", true }, { "tombstones", true } } },
+    }).dump();
+}
+
+static void reply_config(osd_client_t *cl, const std::string & body)
+{
+    assert(cl->sent_ops.size() == 1);
+    auto it = cl->sent_ops.begin();
+    osd_op_t *op = it->second;
+    cl->sent_ops.erase(it);
+    assert(cl->write_ops.size() == 1 && cl->write_ops.front() == op);
+    cl->write_ops.pop_front();
+    free(op->buf);
+    op->iov.reset();
+    op->buf = malloc_or_die(body.size()+1);
+    memcpy(op->buf, body.data(), body.size());
+    ((char*)op->buf)[body.size()] = 0;
+    op->reply.hdr.magic = SECONDARY_OSD_REPLY_MAGIC;
+    op->reply.hdr.id = op->req.hdr.id;
+    op->reply.hdr.opcode = OSD_OP_SHOW_CONFIG;
+    op->reply.hdr.retval = body.size()+1;
+    std::function<void(osd_op_t*)>(op->callback)(op);
+}
+
+static void check_case(const char *name, const std::string & body, bool hook_result,
+    int expected_hook_calls, bool expected_accept)
+{
+    printf("%s\n", name);
+    timerfd_manager_t tfd([](int, bool, std::function<void(int, int)>) {});
+    test_messenger_t *msgr = new test_messenger_t();
+    msgr->osd_num = 1;
+    msgr->tfd = &tfd;
+    msgr->repeer_pgs = [](osd_num_t) {};
+    int hook_calls = 0;
+    msgr->check_config_hook = [&](osd_client_t *cl, json11::Json conf)
+    {
+        hook_calls++;
+        cl->enable_pg_locks = conf["features"]["pg_locks"].bool_value();
+        cl->enable_tombstones = conf["features"]["tombstones"].bool_value();
+        return hook_result;
+    };
+    const uint64_t client_id = msgr->next_client_id++;
+    osd_client_t *cl = new osd_client_t();
+    cl->client_id = client_id;
+    cl->peer_state = PEER_CONNECTED;
+    cl->osd_num = 2;
+    msgr->clients[client_id] = cl;
+    msgr->wanted_peers[2].address_list = json11::Json::array { "127.0.0.1" };
+    msgr->send_peer_config(cl);
+    reply_config(cl, body);
+    assert(hook_calls == expected_hook_calls);
+    if (expected_accept)
+    {
+        assert(msgr->clients.find(client_id) != msgr->clients.end());
+        assert(msgr->osd_peers.size() == 1 && msgr->osd_peers.at(2) == cl);
+        assert(msgr->wanted_peers.find(2) == msgr->wanted_peers.end());
+        assert(cl->enable_pg_locks);
+        assert(cl->enable_tombstones);
+    }
+    else
+    {
+        assert(msgr->clients.empty());
+        assert(msgr->osd_peers.empty());
+    }
+    delete msgr;
+}
+
+int main(int narg, char *args[])
+{
+    check_case("malformed JSON rejected", "{", true, 0, false);
+    check_case("wrong osd_num rejected", valid_config(3, OSD_PROTOCOL_VERSION), true, 0, false);
+    check_case("wrong protocol_version rejected", valid_config(2, OSD_PROTOCOL_VERSION+1), true, 0, false);
+    check_case("hook rejection disconnects peer", valid_config(2, OSD_PROTOCOL_VERSION), false, 1, false);
+    check_case("valid config accepted", valid_config(2, OSD_PROTOCOL_VERSION), true, 1, true);
+    printf("OK\n");
+    return 0;
+}

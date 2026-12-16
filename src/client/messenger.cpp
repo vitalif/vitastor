@@ -743,24 +743,24 @@ void osd_messenger_t::check_peer_config(osd_client_t *cl)
                 err = true;
                 fprintf(stderr, "Failed to get config from OSD %ju: bad JSON: %s, disconnecting peer\n", cl->osd_num, json_err.c_str());
             }
-            else if (config["osd_num"].uint64_value() != cl->osd_num)
-            {
-                err = true;
-                fprintf(stderr, "Connected to OSD %ju instead of OSD %ju, peer state is outdated, disconnecting peer\n", config["osd_num"].uint64_value(), cl->osd_num);
-            }
-            else if (config["protocol_version"].uint64_value() != OSD_PROTOCOL_VERSION)
-            {
-                err = true;
-                fprintf(
-                    stderr, "OSD %ju protocol version is %ju, but only version %u is supported.\n"
-                    " If you need to upgrade from 0.5.x please request it via the issue tracker.\n",
-                    cl->osd_num, config["protocol_version"].uint64_value(), OSD_PROTOCOL_VERSION
-                );
-            }
-            if (check_config_hook)
-            {
-                err = !check_config_hook(cl, config);
-            }
+        }
+        if (!err && config["osd_num"].uint64_value() != cl->osd_num)
+        {
+            err = true;
+            fprintf(stderr, "Connected to OSD %ju instead of OSD %ju, peer state is outdated, disconnecting peer\n", config["osd_num"].uint64_value(), cl->osd_num);
+        }
+        if (!err && config["protocol_version"].uint64_value() != OSD_PROTOCOL_VERSION)
+        {
+            err = true;
+            fprintf(
+                stderr, "OSD %ju protocol version is %ju, but only version %u is supported.\n"
+                " If you need to upgrade from 0.5.x please request it via the issue tracker.\n",
+                cl->osd_num, config["protocol_version"].uint64_value(), OSD_PROTOCOL_VERSION
+            );
+        }
+        if (!err && check_config_hook)
+        {
+            err = !check_config_hook(cl, config);
         }
         if (!err && use_proto_checksums)
         {
