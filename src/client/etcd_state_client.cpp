@@ -234,7 +234,7 @@ void etcd_state_client_t::parse_config(const json11::Json & config)
     this->etcd_min_reload_interval = config["etcd_min_reload_interval"].uint64_value();
     if (this->etcd_min_reload_interval <= 0)
     {
-        this->etcd_min_reload_interval = 50;
+        this->etcd_min_reload_interval = 1000;
     }
 }
 
