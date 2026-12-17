@@ -3487,6 +3487,106 @@ void test_partial_write_object_state_refs()
     printf("test_partial_write_object_state_refs passed\n");
 }
 
+void test_partial_write_object_counts()
+{
+    printf("test_partial_write_object_counts\n");
+
+    const int block_size = 128*1024;
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(1, 2, 1, 1, { { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", block_size },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+    f.connect_peer(2);
+    f.complete_peering_empty();
+
+    auto & pg = f.pg(1, 1);
+    auto inode = INODE_WITH_POOL(1, 1);
+    assert(pg.state == PG_ACTIVE && pg.total_count == 0 && pg.clean_count == 0);
+
+    auto write = [&](uint64_t old_version, bool fail_peer)
+    {
+        auto *op = make_write_op(inode, 0, block_size, 0xab);
+        int retval = -1;
+        op->callback = [&](osd_op_t *op) { retval = op->reply.hdr.retval; };
+        f.exec(op);
+        f.bs_zero_read_ok(old_version);
+        f.bs_write_ok(BS_OP_WRITE_STABLE, old_version+1);
+        if (fail_peer)
+        {
+            f.peer_complete(f.peer_take(2, OSD_OP_SEC_WRITE_STABLE), -ENOSPC);
+            assert(retval == -ENOSPC);
+        }
+        else
+        {
+            f.peer_write_ok(2, OSD_OP_SEC_WRITE_STABLE, old_version+1);
+            assert(retval == block_size);
+        }
+        delete op;
+    };
+
+    auto delete_object = [&](uint64_t version)
+    {
+        auto *op = make_self_rw(OSD_OP_DELETE, inode, 0, 0);
+        int retval = -1;
+        op->callback = [&](osd_op_t *op) { retval = op->reply.hdr.retval; };
+        f.exec(op);
+        f.bs_zero_read_ok(version);
+        if (version)
+        {
+            auto *local_delete = f.bs->take(BS_OP_DELETE);
+            local_delete->retval = 0;
+            local_delete->callback(local_delete);
+            f.peer_write_ok(2, OSD_OP_SEC_DELETE, version+1);
+        }
+        assert(retval == 0);
+        assert(pg.state == PG_ACTIVE && pg.total_count == 0 && pg.clean_count == 0);
+        delete op;
+    };
+
+    // The first partial write materializes one object. Retrying keeps the same count.
+    write(0, true);
+    assert(pg.state == (PG_ACTIVE|PG_HAS_DEGRADED) && pg.total_count == 1 && pg.clean_count == 0);
+    write(1, true);
+    assert(pg.state == (PG_ACTIVE|PG_HAS_DEGRADED) && pg.total_count == 1 && pg.clean_count == 0);
+
+    // Recovery reads the existing replica and restores the clean count.
+    auto *recovery = make_write_op(inode, 0, 0, 0);
+    int recovery_retval = -1;
+    recovery->callback = [&](osd_op_t *op) { recovery_retval = op->reply.hdr.retval; };
+    f.exec(recovery);
+    auto *read = f.bs->take(BS_OP_READ);
+    assert(read->len == block_size);
+    memset(read->buf, 0xab, read->len);
+    memset(read->bitmap, 0xff, block_size/4096/8);
+    read->version = 2;
+    read->retval = read->len;
+    read->callback(read);
+    f.bs_write_ok(BS_OP_WRITE_STABLE, 3);
+    f.peer_write_ok(2, OSD_OP_SEC_WRITE_STABLE, 3);
+    assert(recovery_retval == 0);
+    assert(pg.state == PG_ACTIVE && pg.total_count == 1 && pg.clean_count == 1);
+    delete recovery;
+    delete_object(3);
+
+    // A failed overwrite of an existing clean object only changes the clean count.
+    write(0, false);
+    assert(pg.total_count == 1 && pg.clean_count == 1);
+    write(1, true);
+    assert(pg.state == (PG_ACTIVE|PG_HAS_DEGRADED) && pg.total_count == 1 && pg.clean_count == 0);
+    write(2, true);
+    assert(pg.total_count == 1 && pg.clean_count == 0);
+    delete_object(3);
+    delete_object(0);
+
+    printf("test_partial_write_object_counts passed\n");
+}
+
 // A repeated delete of an already deleted object must succeed as a no-op.
 // The fact-version read of the repeat sees ENOENT - that must resolve to
 // "nothing to delete", not to an error.
@@ -5930,6 +6030,7 @@ int main(int narg, char *args[])
     test_repeated_partial_write_unmarks_outdated();
     test_partial_write_to_misplaced_object();
     test_partial_write_object_state_refs();
+    test_partial_write_object_counts();
     test_repeated_delete_is_noop();
     test_read_enoent_waits_behind_running_delete();
     test_read_enoent_without_racing_op_marks_corrupted();

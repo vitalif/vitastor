@@ -599,7 +599,14 @@ pg_osd_set_state_t *osd_t::mark_object_corrupted(pg_t & pg, object_id oid,
 pg_osd_set_state_t *osd_t::mark_partial_write(pg_t & pg, osd_op_t *cur_op)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
-    return mark_object(pg, op_data->oid, op_data->object_state, true, [&](pg_osd_set_t & new_set)
+    // A successful replica write creates the object even if the request fails.
+    if (op_data->orig_ver == 0)
+    {
+        pg.total_count++;
+    }
+    const bool was_clean = op_data->orig_ver != 0 && !op_data->object_state;
+    bool changed = false;
+    auto *object_state = mark_object(pg, op_data->oid, op_data->object_state, true, [&](pg_osd_set_t & new_set)
     {
         // Mark object chunk(s) as outdated
         int changes = 0;
@@ -652,8 +659,15 @@ pg_osd_set_state_t *osd_t::mark_partial_write(pg_t & pg, osd_op_t *cur_op)
                 });
             }
         }
+        changed = changes > 0;
         return changes;
     });
+    // Only an existing object that this write moved out of the clean set was counted as clean.
+    if (was_clean && changed && object_state)
+    {
+        pg.clean_count--;
+    }
+    return object_state;
 }
 
 pg_osd_set_state_t* osd_t::add_object_to_set(pg_t & pg, const object_id oid, const pg_osd_set_t & osd_set,
