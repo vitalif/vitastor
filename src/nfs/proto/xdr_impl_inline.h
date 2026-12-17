@@ -79,6 +79,7 @@ struct XDR
     int x_op;
     bool rdma = false;
     void *rdma_chunk = NULL;
+    size_t rdma_chunk_size = 0;
     bool rdma_chunk_used = false;
 
     // For decoding:
@@ -137,10 +138,17 @@ inline int xdr_bytes(XDR *xdrs, xdr_string_t *data, uint32_t maxlen, bool rdma_c
         if (rdma_chunk && xdrs->rdma && xdrs->rdma_chunk)
         {
             // Take (only a single) RDMA chunk from xdrs->rdma_chunk while decoding
-            assert(!xdrs->rdma_chunk_used);
+            if (xdrs->rdma_chunk_used)
+                return 0;
+            // Chunk total must match the XDR opaque length (possibly padded to 4 bytes)
+            uint64_t padded_len = len_pad4(len);
+            if (xdrs->rdma_chunk_size != len && xdrs->rdma_chunk_size != padded_len)
+                return 0;
             xdrs->rdma_chunk_used = true;
             data->data = (char*)xdrs->rdma_chunk;
             data->size = len;
+            xdrs->buf += 4;
+            xdrs->avail -= 4;
             return 1;
         }
         uint64_t padded = len_pad4(len);

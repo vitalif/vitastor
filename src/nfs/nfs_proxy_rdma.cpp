@@ -17,6 +17,7 @@
 #include "proto/rpc_rdma.h"
 
 #include "nfs_proxy.h"
+#include "nfs_rdma_chunks.h"
 
 #include "rdma_alloc.h"
 
@@ -987,20 +988,24 @@ ignore_msg:
 int nfs_rdma_conn_t::post_chunk_reads(rpc_op_t *rop, bool push)
 {
     rop->referenced = 1;
-    size_t read_chunk_size = 0;
-    size_t read_chunk_count = 0;
-    for (auto cur = rop->in_rdma_msg.rdma_body.rdma_msg.rdma_reads; cur; cur = cur->next)
+    size_t max_read_chunk_size = ctx->proxy->nfs_max_bytes_per_client;
+    if (!max_read_chunk_size || max_read_chunk_size > MAX_REQUEST_SIZE)
+        max_read_chunk_size = MAX_REQUEST_SIZE;
+    rdma_read_chunks_info_t chunks;
+    int rc = parse_rdma_read_chunks(
+        rop->in_rdma_msg.rdma_body.rdma_msg.rdma_reads,
+        max_rdma_reads, max_read_chunk_size, max_read_chunk_size, &chunks
+    );
+    if (rc != RDMA_READ_CHUNKS_OK)
     {
-        read_chunk_size += cur->entry.target.length;
-        read_chunk_count++;
-    }
-    if (read_chunk_count > max_rdma_reads)
-    {
-        fprintf(stderr, "Read chunk count (%zu) exceeds max_rdma_reads (%d), sending ERR_CHUNK\n", read_chunk_count, max_rdma_reads);
+        fprintf(stderr, "Invalid RDMA read chunk list (error %d: count %zu, total %zu, max %zu), sending ERR_CHUNK\n",
+            rc, chunks.count, chunks.total_size, max_read_chunk_size);
         rop->rdma_error = ERR_CHUNK;
         rpc_queue_reply(rop);
         return -1;
     }
+    size_t read_chunk_size = chunks.total_size;
+    size_t read_chunk_count = chunks.count;
     if (cur_send+read_chunk_count > ctx->max_send_wr ||
         cur_rdma_reads+read_chunk_count > max_rdma_reads)
     {
@@ -1049,7 +1054,7 @@ int nfs_rdma_conn_t::post_chunk_reads(rpc_op_t *rop, bool push)
         fprintf(stderr, "Posting RDMA read failed: %s\n", strerror(err));
         exit(1);
     }
-    xdr_set_rdma_chunk(rop->xdrs, buf);
+    xdr_set_rdma_chunk(rop->xdrs, buf, read_chunk_size);
     chunk_inbox.push_back(rop);
     cur_send += read_chunk_count;
     cur_rdma_reads += read_chunk_count;

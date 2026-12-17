@@ -11,6 +11,7 @@
 
 #include "nfs/proto/xdr_impl.h"
 #include "nfs/proto/xdr_impl_inline.h"
+#include "nfs/nfs_rdma_chunks.h"
 
 struct bytes_args
 {
@@ -159,7 +160,7 @@ static void test_rdma_chunk_maxlen()
 
     xdr_reset(x);
     xdr_set_rdma(x);
-    xdr_set_rdma_chunk(x, chunk);
+    xdr_set_rdma_chunk(x, chunk, sizeof(chunk));
     assert(!xdr_decode(x, buf, 4, decode_bytes, &a));
     assert(a.str.size == 0);
 
@@ -167,10 +168,144 @@ static void test_rdma_chunk_maxlen()
     a.maxlen = 8;
     xdr_reset(x);
     xdr_set_rdma(x);
-    xdr_set_rdma_chunk(x, chunk);
+    xdr_set_rdma_chunk(x, chunk, sizeof(chunk));
     assert(xdr_decode(x, buf, 4, decode_bytes, &a));
     assert(a.str.size == 8 && a.str.data == (char*)chunk);
     xdr_destroy(x);
+}
+
+static void test_rdma_chunk_size()
+{
+    printf("-- rdma_chunk_size\n");
+    XDR *x = xdr_create();
+    uint8_t buf[4];
+    memset(buf, 0, sizeof(buf));
+    bytes_args a = { { 0, NULL }, ~0u, true };
+
+    // Wire length larger than chunk size (1MB opaque with a 1-byte chunk)
+    char small[1] = { 'x' };
+    put_be32(buf, 1048576);
+    xdr_reset(x);
+    xdr_set_rdma(x);
+    xdr_set_rdma_chunk(x, small, sizeof(small));
+    assert(!xdr_decode(x, buf, 4, decode_bytes, &a));
+
+    // Chunk larger than payload
+    char chunk[32] = {};
+    put_be32(buf, 16);
+    xdr_reset(x);
+    xdr_set_rdma(x);
+    xdr_set_rdma_chunk(x, chunk, sizeof(chunk));
+    a.str = { 0, NULL };
+    assert(!xdr_decode(x, buf, 4, decode_bytes, &a));
+
+    // Exact size match
+    char chunk16[16];
+    memset(chunk16, 'a', sizeof(chunk16));
+    put_be32(buf, 16);
+    xdr_reset(x);
+    xdr_set_rdma(x);
+    xdr_set_rdma_chunk(x, chunk16, sizeof(chunk16));
+    a.str = { 0, NULL };
+    assert(xdr_decode(x, buf, 4, decode_bytes, &a));
+    assert(a.str.size == 16 && a.str.data == chunk16);
+    assert(xdr_get_rdma_chunk(x) == chunk16);
+
+    // A 4-byte padded chunk is also valid for an unaligned payload
+    char chunk8[8];
+    memset(chunk8, 'b', sizeof(chunk8));
+    put_be32(buf, 5);
+    xdr_reset(x);
+    xdr_set_rdma(x);
+    xdr_set_rdma_chunk(x, chunk8, sizeof(chunk8));
+    a.str = { 0, NULL };
+    assert(xdr_decode(x, buf, 4, decode_bytes, &a));
+    assert(a.str.size == 5 && a.str.data == chunk8);
+
+    // Huge wire length must fail without overflow
+    put_be32(buf, 0xFFFFFFF9u);
+    xdr_reset(x);
+    xdr_set_rdma(x);
+    xdr_set_rdma_chunk(x, chunk16, sizeof(chunk16));
+    a.str = { 0, NULL };
+    assert(!xdr_decode(x, buf, 4, decode_bytes, &a));
+
+    // Chunk can only be used once per message
+    uint8_t wire[8];
+    put_be32(wire, 4);
+    put_be32(wire+4, 4);
+    char chunk4[4] = {};
+    xdr_reset(x);
+    xdr_set_rdma(x);
+    xdr_set_rdma_chunk(x, chunk4, sizeof(chunk4));
+    a.str = { 0, NULL };
+    assert(xdr_decode(x, wire, sizeof(wire), decode_bytes, &a));
+    assert(a.str.size == 4 && a.str.data == chunk4);
+    a.str = { 0, NULL };
+    assert(!xdr_decode(x, wire+4, 4, decode_bytes, &a));
+    xdr_destroy(x);
+}
+
+static void test_rdma_read_chunks()
+{
+    printf("-- rdma_read_chunks\n");
+    xdr_read_list c2 = {};
+    xdr_read_list c1 = {};
+    rdma_read_chunks_info_t info;
+    c1.entry.position = 0x40;
+    c1.entry.target.handle = 0x123;
+    c1.entry.target.length = 16;
+    c1.entry.target.offset = 0x1000;
+    c2.entry.position = 0x50;
+    c2.entry.target.handle = 0x124;
+    c2.entry.target.length = 32;
+    c2.entry.target.offset = 0x2000;
+    c1.next = &c2;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 100, &info) == RDMA_READ_CHUNKS_OK);
+    assert(info.count == 2 && info.total_size == 48);
+    c1.next = NULL;
+    assert(parse_rdma_read_chunks(&c1, 16, 16, 16, &info) == RDMA_READ_CHUNKS_OK);
+    assert(info.count == 1 && info.total_size == 16);
+    assert(parse_rdma_read_chunks(NULL, 16, 16, 16, &info) == RDMA_READ_CHUNKS_OK);
+    assert(info.count == 0 && info.total_size == 0);
+
+    c1.next = &c2;
+    assert(parse_rdma_read_chunks(&c1, 1, 64, 100, &info) == RDMA_READ_CHUNKS_TOO_MANY);
+    c1.next = NULL;
+    c1.entry.target.length = 0;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 100, &info) == RDMA_READ_CHUNKS_BAD_LENGTH);
+    c1.entry.target.length = 16;
+    assert(parse_rdma_read_chunks(&c1, 16, 8, 100, &info) == RDMA_READ_CHUNKS_BAD_LENGTH);
+
+    // Non-contiguous / overlapping positions
+    c1.next = &c2;
+    c2.entry.position = 0x4C;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 100, &info) == RDMA_READ_CHUNKS_BAD_POSITION);
+    c2.entry.position = 0x60;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 100, &info) == RDMA_READ_CHUNKS_BAD_POSITION);
+
+    // Position arithmetic overflow
+    c1.next = NULL;
+    c1.entry.position = 0xFFFFFFF0U;
+    c1.entry.target.length = 0x20;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 100, &info) == RDMA_READ_CHUNKS_BAD_POSITION);
+
+    // Remote offset + length overflow
+    c1.entry.position = 0;
+    c1.entry.target.length = 8;
+    c1.entry.target.offset = UINT64_MAX - 3;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 100, &info) == RDMA_READ_CHUNKS_BAD_POSITION);
+    c1.entry.target.offset = 0;
+
+    // Total size limit / overflow
+    c1.entry.target.length = 16;
+    assert(parse_rdma_read_chunks(&c1, 16, 64, 15, &info) == RDMA_READ_CHUNKS_TOO_LARGE);
+    c1.entry.target.length = 0xFFFFFFFFU;
+    assert(parse_rdma_read_chunks(&c1, 16, 0xFFFFFFFFU, 0xFFFFFFFFU, &info) == RDMA_READ_CHUNKS_OK);
+    c2.entry.position = 0xFFFFFFFFU;
+    c2.entry.target.length = 0xFFFFFFFFU;
+    c1.next = &c2;
+    assert(parse_rdma_read_chunks(&c1, 16, 0xFFFFFFFFU, SIZE_MAX, &info) == RDMA_READ_CHUNKS_BAD_POSITION);
 }
 
 int main()
@@ -180,6 +315,8 @@ int main()
     test_short_and_padding();
     test_valid_lengths();
     test_rdma_chunk_maxlen();
+    test_rdma_chunk_size();
+    test_rdma_read_chunks();
     printf("all xdr_bytes tests passed\n");
     return 0;
 }

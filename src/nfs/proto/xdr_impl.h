@@ -7,6 +7,7 @@
 
 #include <sys/uio.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <string>
 
 #define XDR_COPY_LENGTH 128
@@ -58,8 +59,8 @@ void xdr_reset(XDR *xdrs);
 // Mark XDR as used for RDMA
 void xdr_set_rdma(XDR *xdrs);
 
-// Set (single) RDMA chunk buffer for this xdr before decoding an RDMA message
-void xdr_set_rdma_chunk(XDR *xdrs, void *chunk);
+// Set (single) RDMA chunk buffer and its size for this xdr before decoding an RDMA message
+void xdr_set_rdma_chunk(XDR *xdrs, void *chunk, size_t chunk_size = 0);
 
 // Get the current RDMA chunk buffer
 void* xdr_get_rdma_chunk(XDR *xdrs);

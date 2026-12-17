@@ -21,10 +21,11 @@ void xdr_set_rdma(XDR *xdrs)
     xdrs->rdma = true;
 }
 
-void xdr_set_rdma_chunk(XDR *xdrs, void *chunk)
+void xdr_set_rdma_chunk(XDR *xdrs, void *chunk, size_t chunk_size)
 {
     assert(!xdrs->rdma_chunk || !chunk);
     xdrs->rdma_chunk = chunk;
+    xdrs->rdma_chunk_size = chunk ? chunk_size : 0;
 }
 
 void* xdr_get_rdma_chunk(XDR *xdrs)
@@ -41,6 +42,7 @@ void xdr_reset(XDR *xdrs)
     xdrs->buf = NULL;
     xdrs->rdma = false;
     xdrs->rdma_chunk = NULL;
+    xdrs->rdma_chunk_size = 0;
     xdrs->rdma_chunk_used = false;
     xdrs->avail = 0;
     xdrs->allocs.resize(0);
