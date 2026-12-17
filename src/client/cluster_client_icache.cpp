@@ -82,7 +82,6 @@ std::shared_ptr<inode_cache_t> cluster_client_t::inode_cache_get(inode_t ino)
             clock_gettime(CLOCK_REALTIME, &tv);
             if (icache_it->second->err_timeout.tv_sec > tv.tv_sec)
                 return icache_it->second;
-            printf("%lu\n", icache_it->second ? icache_it->second->err_timeout.tv_sec : 0);
         }
         else
             return icache_it->second;
@@ -162,6 +161,8 @@ std::shared_ptr<inode_cache_t> cluster_client_t::inode_cache_get(inode_t ino)
                 {
                     icache->err_code = EPERM;
                     icache->err_timeout = ik.load_time;
+                    if (vault_url.empty() || !icache->err_timeout.tv_sec)
+                        clock_gettime(CLOCK_REALTIME, &icache->err_timeout);
                     icache->err_timeout.tv_sec += vault_error_timeout_sec;
                     enc_key_count = 0;
                 }

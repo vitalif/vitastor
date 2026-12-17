@@ -3,8 +3,10 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <openssl/rand.h>
 
@@ -21,6 +23,7 @@ public:
     }
 
     static void test_vault();
+    static void test_vault_no_url();
 };
 
 void configure_single_pg_pool(etcd_state_client_mock_t *mock, const char *immediate_commit = "none")
@@ -1096,6 +1099,45 @@ void cluster_client_test_t::test_vault()
     printf("[ok] basic vault key fetch test\n");
 }
 
+void cluster_client_test_t::test_vault_no_url()
+{
+    json11::Json::object config;
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int fd, bool wr, std::function<void(int, int)> callback){});
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, config, std::unique_ptr<etcd_state_client_t>(mock));
+
+    mock->set("/vitastor/config/inode/1/1", json11::Json::object {
+        { "name", "testimg" },
+        { "size", (uint64_t)10*1024*1024*1024 },
+        { "enc_key", "vault:key1" },
+    });
+    configure_single_pg_pool(mock);
+    mock->resume();
+
+    timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    auto icache1 = cli->inode_cache_get(0x1000000000001);
+    assert(icache1 && icache1->err_code == EPERM);
+    // Missing vault_url must still cache the error until vault_error_timeout_sec expires
+    assert(icache1->err_timeout.tv_sec > now.tv_sec);
+
+    std::shared_ptr<inode_cache_t> icache2 = cli->inode_cache_get(0x1000000000001);
+    assert(icache2 == icache1);
+
+    // Rebuilding an expired cached error must not print the raw timestamp either
+    icache1->err_timeout.tv_sec -= cli->vault_error_timeout_sec+1;
+    clock_gettime(CLOCK_REALTIME, &now);
+    std::shared_ptr<inode_cache_t> icache3 = cli->inode_cache_get(0x1000000000001);
+    assert(icache3 && icache3 != icache1 && icache3->err_code == EPERM);
+    assert(icache3->err_timeout.tv_sec > now.tv_sec);
+
+    delete cli;
+    delete tfd;
+    printf("[ok] vault missing vault_url error cache test\n");
+}
+
 void test_pg_config_disappears()
 {
     json11::Json config;
@@ -1656,6 +1698,7 @@ int main(int narg, char *args[])
     test_cas_cross_object();
     test_wait_up_timeout_inactive_pg();
     cluster_client_test_t::test_vault();
+    cluster_client_test_t::test_vault_no_url();
     test_pg_config_disappears();
     test_sync_released_during_continue_ops();
     test_snapshot_over_nonexistent_pool();
