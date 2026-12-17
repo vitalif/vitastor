@@ -138,8 +138,10 @@ function filter_osds_by_root_node(global_config, pool_tree, root_node)
         }
     }
     let cur = pool_tree[root_node] || {};
-    while (cur && cur.id)
+    const seen = {};
+    while (cur && cur.id && !seen[cur.id])
     {
+        seen[cur.id] = true;
         included.unshift(cur);
         cur = pool_tree[cur.parent||''];
     }
