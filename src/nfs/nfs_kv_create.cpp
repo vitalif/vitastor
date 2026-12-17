@@ -314,12 +314,13 @@ int kv_nfs3_create_proc(void *opaque, rpc_op_t *rop)
     {
         st->attrobj["verf"] = *(uint64_t*)&args->how.verf;
     }
-    else if (args->how.mode == NFS_UNCHECKED)
+    else if (args->how.mode == NFS_UNCHECKED || args->how.mode == NFS_GUARDED)
     {
-        kv_create_setattr(st->attrobj, args->how.obj_attributes);
-        if (args->how.obj_attributes.size.set_it)
+        auto & sattr = args->how.mode == NFS_GUARDED ? args->how.g_obj_attributes : args->how.obj_attributes;
+        kv_create_setattr(st->attrobj, sattr);
+        if (sattr.size.set_it)
         {
-            st->attrobj["size"] = (uint64_t)args->how.obj_attributes.size.size;
+            st->attrobj["size"] = (uint64_t)sattr.size.size;
             st->attrobj["empty"] = true;
         }
     }
