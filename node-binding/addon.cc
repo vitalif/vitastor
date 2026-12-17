@@ -33,6 +33,7 @@ NAN_MODULE_INIT(InitAddon)
 
     Nan::SetPrototypeMethod(tpl, "read", NodeVitastorImage::Read);
     Nan::SetPrototypeMethod(tpl, "write", NodeVitastorImage::Write);
+    Nan::SetPrototypeMethod(tpl, "delete", NodeVitastorImage::Delete);
     Nan::SetPrototypeMethod(tpl, "sync", NodeVitastorImage::Sync);
     Nan::SetPrototypeMethod(tpl, "get_info", NodeVitastorImage::GetInfo);
     Nan::SetPrototypeMethod(tpl, "read_bitmap", NodeVitastorImage::ReadBitmap);
