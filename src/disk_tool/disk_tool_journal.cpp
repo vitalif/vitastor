@@ -502,8 +502,7 @@ int disk_tool_t::write_json_journal(json11::Json entries)
             : (type == JE_SMALL_WRITE || type == JE_SMALL_WRITE_INSTANT
                 ? sizeof(journal_entry_small_write) + dsk.clean_entry_bitmap_size + data_csum_size
                 : (type == JE_BIG_WRITE || type == JE_BIG_WRITE_INSTANT
-                    ? sizeof(journal_entry_big_write) + dsk.clean_entry_bitmap_size +
-                        (dsk.data_csum_type ? rec["len"].uint64_value()/dsk.csum_block_size*(dsk.data_csum_type & 0xFF) : 0)
+                    ? sizeof(journal_entry_big_write) + dsk.clean_entry_bitmap_size + data_csum_size
                     : sizeof(journal_entry_del))));
         if (entry_size > dsk.journal_block_size)
         {
