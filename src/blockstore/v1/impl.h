@@ -289,7 +289,7 @@ class blockstore_impl_t: public blockstore_i
     int continue_stable(blockstore_op_t *op);
     void mark_stable(obj_ver_id ov, bool forget_dirty = false);
     void stabilize_object(object_id oid, uint64_t max_ver);
-    blockstore_op_t* selective_sync(blockstore_op_t *op);
+    blockstore_op_t* selective_sync(blockstore_op_t *op, int *retval);
     int split_stab_op(blockstore_op_t *op, std::function<int(obj_ver_id v)> decider);
 
     // Rollback

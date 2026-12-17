@@ -73,6 +73,11 @@ struct bs_test_t
         return it == bs->dirty_db.end() ? NULL : &it->second;
     }
 
+    size_t unsynced_big_size()
+    {
+        return bs->unsynced_big_writes.size();
+    }
+
     void force_compaction()
     {
         printf("triggering compaction\n");
@@ -1076,6 +1081,143 @@ static void test_write_no_space_eagain()
     assert(!blocked_retval);
 
     free(buf);
+}
+
+
+// selective_sync() must not lose the versions it selected when the immediate
+// sync runs out of journal space (-EAGAIN) and restores them to the unsynced lists
+static void test_selective_sync_eagain()
+{
+    printf("\n-- test_selective_sync_eagain\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    test.config["immediate_commit"] = "none";
+    test.config["disable_data_fsync"] = "1";
+    test.config["autosync_writes"] = "0";
+    // Keep journal entry sizes independent of default_cfg() defaults:
+    // block_size/bitmap_granularity give a 4-byte clean entry bitmap, so a big
+    // write journal entry is 60 bytes and a delete entry is 40 bytes
+    test.config["block_size"] = "131072";
+    test.config["bitmap_granularity"] = "4096";
+    // 1 MB journal (data_offset is 32 MB)
+    test.config["journal_offset"] = std::to_string(31*1024*1024);
+    test.init();
+    assert(test.dsk().clean_entry_bitmap_size == 4);
+    printf("blockstore initialized\n");
+
+    // Prepare a small-write object and flush it so that subsequent writes are
+    // small writes (not initial big writes) and the journal is clean
+    object_id small_oid = { .inode = 2, .stripe = 0 };
+    object_id del_oid = { .inode = 3, .stripe = 0 };
+    uint8_t *small_buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(small_buf, 0xBB, 4096);
+    blockstore_op_t op;
+    for (object_id oid: { small_oid, del_oid })
+    {
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = oid;
+        op.version = 1;
+        op.offset = 0;
+        op.len = 4096;
+        op.buf = small_buf;
+        test.exec_op(&op);
+        assert(op.retval == 4096);
+    }
+    op.opcode = BS_OP_SYNC;
+    op.buf = NULL;
+    op.len = 0;
+    test.exec_op(&op);
+    assert(op.retval == 0);
+    assert(test.used_blocks() == 2);
+    test.force_compaction();
+    assert(test.used_blocks() == 2);
+
+    // Write a big object which stays unsynced in unsynced_big_writes
+    object_id big_oid = { .inode = 1, .stripe = 0 };
+    uint8_t *big_buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 128*1024);
+    memset(big_buf, 0xAA, 128*1024);
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = big_oid;
+    op.version = 1;
+    op.offset = 0;
+    op.len = 128*1024;
+    op.buf = big_buf;
+    test.exec_op(&op);
+    assert(op.retval == 128*1024);
+    assert(test.unsynced_big_size() == 1);
+
+    // Fill the journal with unsynced small writes
+    int i = 0, retval = 0;
+    for (; i < 10000 && retval != -EAGAIN; i++)
+    {
+        // Instant small writes don't reserve journal space for future syncs,
+        // so the journal gets physically full
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = small_oid;
+        op.version = 0;
+        op.offset = 0;
+        op.len = 4096;
+        op.buf = small_buf;
+        test.exec_op(&op);
+        retval = op.retval;
+    }
+    assert(retval == -EAGAIN);
+    assert(test.unsynced_big_size() == 1);
+
+    // Fill the rest of the journal sector with zero-length writes
+    retval = 0;
+    int z = 0;
+    for (; z < 1000 && retval != -EAGAIN; z++)
+    {
+        op.opcode = BS_OP_WRITE_STABLE;
+        op.oid = small_oid;
+        op.version = 0;
+        op.offset = 0;
+        op.len = 0;
+        op.buf = NULL;
+        test.exec_op(&op);
+        retval = op.retval;
+    }
+    assert(retval == -EAGAIN);
+    assert(test.unsynced_big_size() == 1);
+
+    // Delete a clean object to fill the last few bytes of the journal sector:
+    // a big write journal entry is 60 bytes, the delete entry is 40 bytes
+    op.opcode = BS_OP_DELETE;
+    op.oid = del_oid;
+    op.version = 0;
+    op.offset = 0;
+    op.len = 0;
+    op.buf = NULL;
+    test.exec_op(&op);
+    assert(op.retval == 0);
+
+    // Stabilizing the big write has to sync it first. The immediate selective
+    // sync fails with -EAGAIN, so the version must return to unsynced_big_writes
+    // and the operation must fail with -EAGAIN instead of hanging forever
+    obj_ver_id ov = { .oid = big_oid, .version = 1 };
+    blockstore_op_t st;
+    st.opcode = BS_OP_STABLE;
+    st.buf = (uint8_t*)&ov;
+    st.len = 1;
+    test.exec_op(&st);
+    assert(st.retval == -EAGAIN);
+    assert(test.unsynced_big_size() == 1);
+
+    // A following SYNC still has to cover the big write, so it must
+    // also fail with -EAGAIN instead of reporting success without journaling it
+    blockstore_op_t sy;
+    sy.opcode = BS_OP_SYNC;
+    sy.buf = NULL;
+    sy.len = 0;
+    test.exec_op(&sy);
+    assert(sy.retval == -EAGAIN);
+
+    // The journal is still full with unsynced writes, so just drop the store
+    test.destroy_bs();
+    free(big_buf);
+    free(small_buf);
 }
 
 // Check null dereference in read_bitmap over DELETE
@@ -3659,6 +3801,7 @@ int main(int narg, char *args[])
     test_read_error_is_eio("", 0);
     test_meta_tail_reload();
     test_write_no_space_eagain();
+    test_selective_sync_eagain();
     test_read_bitmap_of_deleted_object();
     test_used_blocks_replay_stable_over_small_write();
     test_used_blocks_replay_delete_over_unstable_big_write();

@@ -98,40 +98,42 @@ static bool check_unsynced(std::vector<obj_ver_id> & check, obj_ver_id ov, std::
     return found;
 }
 
-blockstore_op_t* blockstore_impl_t::selective_sync(blockstore_op_t *op)
+blockstore_op_t* blockstore_impl_t::selective_sync(blockstore_op_t *op, int *retval)
 {
-    unsynced_big_write_count -= unsynced_big_writes.size();
-    unsynced_big_writes.swap(PRIV(op)->sync_big_writes);
-    unsynced_big_write_count += unsynced_big_writes.size();
-    unsynced_small_writes.swap(PRIV(op)->sync_small_writes);
     // Create a sync operation, insert into the end of the queue
     // And move ourselves into the end too!
     // Rather hacky but that's what we need...
     blockstore_op_t *sync_op = new blockstore_op_t;
     sync_op->opcode = BS_OP_SYNC;
     sync_op->buf = NULL;
-    sync_op->callback = [](blockstore_op_t *sync_op)
+    int sync_retval = 0;
+    sync_op->callback = [&sync_retval](blockstore_op_t *sync_op)
     {
+        sync_retval = sync_op->retval;
         delete sync_op;
     };
     init_op(sync_op);
+    // The selected versions were already removed from unsynced_*_writes by
+    // check_unsynced(). Give them to sync_op directly so that the remaining
+    // unsynced versions stay in the global lists. Handing them over via the
+    // global lists and restoring them with unconditional swaps loses them if
+    // continue_sync() immediately restores them and returns -EAGAIN.
+    PRIV(sync_op)->sync_big_writes.swap(PRIV(op)->sync_big_writes);
+    PRIV(sync_op)->sync_small_writes.swap(PRIV(op)->sync_small_writes);
     int sync_res = continue_sync(sync_op);
     if (sync_res != 2)
     {
         // Put SYNC into the queue if it's not finished yet
+        sync_op->callback = [](blockstore_op_t *sync_op)
+        {
+            delete sync_op;
+        };
         submit_queue.push_back(sync_op);
+        return sync_op;
     }
-    // Restore unsynced_writes
-    unsynced_small_writes.swap(PRIV(op)->sync_small_writes);
-    unsynced_big_write_count -= unsynced_big_writes.size();
-    unsynced_big_writes.swap(PRIV(op)->sync_big_writes);
-    unsynced_big_write_count += unsynced_big_writes.size();
-    if (sync_res == 2)
-    {
-        // Sync is immediately completed
-        return NULL;
-    }
-    return sync_op;
+    // Sync is immediately completed
+    *retval = sync_retval;
+    return NULL;
 }
 
 // Returns: 2 = stop processing and dequeue, 0 = stop processing and do not dequeue, 1 = proceed with op itself
@@ -234,7 +236,19 @@ int blockstore_impl_t::split_stab_op(blockstore_op_t *op, std::function<int(obj_
     if (add_sync)
     {
         // Initiate a selective sync for PRIV(op)->sync_(big|small)_writes
-        sync_op = selective_sync(op);
+        int sync_retval = 0;
+        sync_op = selective_sync(op, &sync_retval);
+        if (!sync_op && sync_retval)
+        {
+            // The immediate sync couldn't do its job (-EAGAIN), and its versions
+            // are already back in unsynced_(big|small)_writes. Retry the whole
+            // operation later instead of losing them and waiting forever.
+            free(good_vers.items);
+            free(bad_vers.items);
+            op->retval = sync_retval;
+            FINISH_OP(op);
+            return 2;
+        }
     }
     if (bad_vers.size)
     {

@@ -27,11 +27,16 @@ int blockstore_impl_t::continue_sync(blockstore_op_t *op)
     if (PRIV(op)->op_state == 0)
     {
         stop_sync_submitted = false;
-        unsynced_big_write_count -= unsynced_big_writes.size();
-        PRIV(op)->sync_big_writes.swap(unsynced_big_writes);
-        PRIV(op)->sync_small_writes.swap(unsynced_small_writes);
-        unsynced_big_writes.clear();
-        unsynced_small_writes.clear();
+        if (!PRIV(op)->sync_big_writes.size() && !PRIV(op)->sync_small_writes.size())
+        {
+            // Take over all unsynced writes. selective_sync() pre-fills the
+            // lists with an explicitly selected subset and keeps the rest.
+            unsynced_big_write_count -= unsynced_big_writes.size();
+            PRIV(op)->sync_big_writes.swap(unsynced_big_writes);
+            PRIV(op)->sync_small_writes.swap(unsynced_small_writes);
+            unsynced_big_writes.clear();
+            unsynced_small_writes.clear();
+        }
         if (PRIV(op)->sync_big_writes.size() > 0)
             PRIV(op)->op_state = SYNC_HAS_BIG;
         else if (PRIV(op)->sync_small_writes.size() > 0)
