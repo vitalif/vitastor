@@ -41,7 +41,8 @@ bool cluster_client_t::vault_check_token()
                     if (vault_token.empty() || !ttl)
                     {
                         vault_token_expire.tv_sec += vault_error_timeout_sec;
-                        fprintf(stderr, "No token or lease_duration in Vault response: %s\n", data.dump().c_str());
+                        fprintf(stderr, "No token or lease_duration in Vault response (token %s, lease_duration %ju)\n",
+                            vault_token.empty() ? "missing" : "present", (uintmax_t)ttl);
                     }
                     else
                     {
