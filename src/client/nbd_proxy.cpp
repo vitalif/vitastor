@@ -1292,7 +1292,7 @@ protected:
                 delete op;
                 ringloop->wakeup();
             };
-            if (req_type == NBD_CMD_WRITE)
+            if (req_type == NBD_CMD_WRITE && op->len > 0)
             {
                 cur_op = op;
                 cur_buf = (uint8_t*)buf + sizeof(nbd_reply);
@@ -1301,6 +1301,7 @@ protected:
             }
             else
             {
+                // READ, FLUSH and zero-length WRITE have no data phase
                 cur_op = NULL;
                 cur_buf = &cur_req;
                 cur_left = sizeof(nbd_request);
