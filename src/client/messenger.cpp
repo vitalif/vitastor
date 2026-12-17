@@ -577,14 +577,16 @@ void osd_messenger_t::handle_connect_epoll(int peer_fd)
 void osd_messenger_t::handle_peer_epoll(int peer_fd, int epoll_events)
 {
     auto cl = clients_by_fd.at(peer_fd);
+    // read_requests() below may stop and delete the client, so remember its id
+    uint64_t client_id = cl->client_id;
     if (epoll_events & EPOLLRDHUP)
     {
         // Stop client
         if (log_level > 0)
         {
-            fprintf(stderr, "[OSD %ju] client %ju disconnected\n", this->osd_num, cl->client_id);
+            fprintf(stderr, "[OSD %ju] client %ju disconnected\n", this->osd_num, client_id);
         }
-        stop_client(cl->client_id);
+        stop_client(client_id);
         return;
     }
     if (epoll_events & EPOLLIN)
@@ -593,7 +595,7 @@ void osd_messenger_t::handle_peer_epoll(int peer_fd, int epoll_events)
         cl->read_ready++;
         if (cl->read_ready == 1)
         {
-            read_ready_clients.push_back(cl->client_id);
+            read_ready_clients.push_back(client_id);
             if (ringloop)
                 ringloop->wakeup();
             else
@@ -604,7 +606,7 @@ void osd_messenger_t::handle_peer_epoll(int peer_fd, int epoll_events)
     {
         // The socket became writable again - continue the interrupted use_sync_send_recv
         // read_requests() above may have stopped the client, so look it up again
-        auto cl_it = clients.find(cl->client_id);
+        auto cl_it = clients.find(client_id);
         if (cl_it == clients.end())
         {
             return;
