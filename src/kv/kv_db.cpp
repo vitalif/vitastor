@@ -592,7 +592,9 @@ struct kv_rescue_t
             if (op->retval != op->len)
             {
                 // error
-                finish(op->retval >= 0 ? -EIO : op->retval);
+                int retval = op->retval;
+                delete op;
+                finish(retval >= 0 ? -EIO : retval);
                 return;
             }
             state = 2;
@@ -600,8 +602,8 @@ struct kv_rescue_t
             run();
             delete op;
         };
-        db->cli->execute(op);
         state = 1;
+        db->cli->execute(op);
     }
 
     void parse_block()
