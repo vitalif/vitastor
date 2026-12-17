@@ -153,8 +153,8 @@ class VitastorAuthFilter
     _can_create_in_pool(pool_id, userInfo)
     {
         const pool_cfg = this._get([ ...this.prefix_parts, 'config', 'pools' ], true);
-        return !!(pool_cfg && typeof pool_cfg == 'object' && pool_cfg[pool_id] &&
-            pool_cfg[pool_id].creator_group && userInfo.groups &&
+        return !!(pool_cfg && pool_cfg instanceof Object && !(pool_cfg instanceof Array) &&
+            pool_cfg[pool_id] && pool_cfg[pool_id].creator_group && userInfo.groups &&
             userInfo.groups[pool_cfg[pool_id].creator_group]);
     }
 
@@ -318,12 +318,15 @@ class VitastorAuthFilter
             if (key.substr(0, 13) == '/index/image/')
             {
                 const data = this._decode(kv.key, kv.value);
-                const inode = this._get([ ...this.prefix_parts, 'config', 'inode', data.pool_id, data.id ], true);
-                if (inode && (inode.reader_group && userInfo.groups[inode.reader_group] ||
-                    inode.owner_group && userInfo.groups[inode.owner_group] ||
-                    inode.owner === userInfo.name))
+                if (data && data instanceof Object && !(data instanceof Array))
                 {
-                    return true;
+                    const inode = this._get([ ...this.prefix_parts, 'config', 'inode', data.pool_id, data.id ], true);
+                    if (inode && (inode.reader_group && userInfo.groups[inode.reader_group] ||
+                        inode.owner_group && userInfo.groups[inode.owner_group] ||
+                        inode.owner === userInfo.name))
+                    {
+                        return true;
+                    }
                 }
                 return false;
             }
@@ -456,10 +459,10 @@ class VitastorAuthFilter
         }
         if (!context.username)
         {
-            return {};
+            return null;
         }
         let userInfo = this._get([ ...this.prefix_parts, 'config', 'user', context.username ], true);
-        if (!userInfo)
+        if (!userInfo || !(userInfo instanceof Object) || (userInfo instanceof Array))
         {
             userInfo = {};
         }
@@ -478,12 +481,12 @@ class VitastorAuthFilter
 
     filter_api(context, api/*, data*/)
     {
-        let type = 'client';
-        if (context.user_type === 'osd' || context.user_type === 'mon' || context.user_type === 'admin')
+        const userInfo = this._get_user(context);
+        if (!userInfo)
         {
-            type = context.user_type;
+            return false;
         }
-        return api_perms[type] && api_perms[type][api];
+        return api_perms[userInfo.type] && api_perms[userInfo.type][api];
     }
 
     filter_txn(context, txn)

@@ -175,12 +175,6 @@ function test_unchanged_roles()
         'regular clients should still be able to read maxid');
 }
 
-test_allow_maxid_create();
-test_allow_missing_maxid();
-test_stale_maxid_cas();
-test_deny_non_creator();
-test_unchanged_roles();
-
 function test_monitor_legacy_pgs()
 {
     const filter = new VitastorAuthFilter({ cfg: {} });
@@ -194,8 +188,6 @@ function test_monitor_legacy_pgs()
     // Other /config/ keys remain read-only for the monitor role
     assert.equal(filter.filter_txn(mon, put_txn('/vitastor/config/pools')), null);
 }
-
-test_monitor_legacy_pgs();
 
 // Embedded Antietcd must pass etcd_prefix to the Vitastor auth filter
 async function test_antietcd_prefix()
@@ -277,7 +269,72 @@ async function test_antietcd_prefix()
     }
 }
 
-test_antietcd_prefix().then(() => console.log('OK')).catch(e =>
+function make_user_filter(user_value)
+{
+    const kvs = [];
+    if (user_value !== undefined)
+    {
+        kvs.push([ '/vitastor/config/user/tenant', JSON.stringify(user_value) ]);
+    }
+    return new VitastorAuthFilter({ cfg: { vitastor_prefix: '/vitastor' }, etctree: { state: make_state(kvs) } });
+}
+
+// Missing CN and malformed user records must be denied cleanly without throwing
+function test_missing_cn_and_malformed_user()
+{
+    let filter = make_user_filter();
+    let context = { username: undefined };
+    assert.strictEqual(filter._get_user(context), null);
+    assert.strictEqual(filter.filter_txn(context, {
+        success: [ { request_put: { key: Buffer.from('/vitastor/config/pools') } } ],
+    }), null);
+    let res = { responses: [ { response_range: { kvs: [ { key: Buffer.from('/vitastor/config/pools') } ] } } ] };
+    filter.filter_txn_response(context, {}, res);
+    assert.deepStrictEqual(res.responses[0].response_range.kvs, []);
+    let msg = { result: { events: [ { kv: { key: Buffer.from('/vitastor/config/pools') } } ] } };
+    filter.filter_watch_message(context, msg);
+    assert.deepStrictEqual(msg.result.events, []);
+    assert.strictEqual(filter.filter_api(context, 'maintenance_status'), false);
+
+    // Non-object and array user records still yield complete userInfo with invalid perms
+    for (const value of [ 'bad', 42, [], null ])
+    {
+        filter = make_user_filter(value);
+        context = { username: 'tenant' };
+        const userInfo = filter._get_user(context);
+        assert.strictEqual(userInfo.name, 'tenant');
+        assert.ok(userInfo.perms && userInfo.perms.keys && userInfo.perms.prefixes);
+        assert.strictEqual(filter.filter_txn(context, {
+            success: [ { request_put: { key: Buffer.from('/vitastor/x') } } ],
+        }), null);
+        res = { responses: [ { response_range: { kvs: [ { key: Buffer.from('/vitastor/config/pools') } ] } } ] };
+        filter.filter_txn_response(context, {}, res);
+        assert.deepStrictEqual(res.responses[0].response_range.kvs, []);
+    }
+
+    // Malformed index/image JSON (for example 'null') must not crash read filtering
+    filter = make_user_filter({ type: 'client', groups: [] });
+    context = { username: 'tenant' };
+    assert.strictEqual(filter._check_read({
+        key: '/vitastor/index/image/x',
+        value: 'null',
+    }, filter._get_user(context)), false);
+}
+
+async function run()
+{
+    test_allow_maxid_create();
+    test_allow_missing_maxid();
+    test_stale_maxid_cas();
+    test_deny_non_creator();
+    test_unchanged_roles();
+    test_monitor_legacy_pgs();
+    await test_antietcd_prefix();
+    test_missing_cn_and_malformed_user();
+    console.log('OK');
+}
+
+run().catch(e =>
 {
     console.error(e);
     process.exit(1);
