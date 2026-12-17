@@ -77,21 +77,24 @@ int disk_tool_t::trim_data(std::string device)
         dsk.close_all();
         return r;
     }
-    fprintf(stderr, "Reading journal\n");
-    r = process_journal([this](void *buf)
+    if (dsk.meta_format != BLOCKSTORE_META_FORMAT_HEAP)
     {
-        return process_journal_block(buf, [this](int num, journal_entry *je)
+        fprintf(stderr, "Reading journal\n");
+        r = process_journal([this](void *buf)
         {
-            if (je->type == JE_BIG_WRITE || je->type == JE_BIG_WRITE_INSTANT)
+            return process_journal_block(buf, [this](int num, journal_entry *je)
             {
-                data_alloc->set(je->big_write.location / dsk.data_block_size, true);
-            }
-        });
-    }, false);
-    if (r != 0)
-    {
-        dsk.close_all();
-        return r;
+                if (je->type == JE_BIG_WRITE || je->type == JE_BIG_WRITE_INSTANT)
+                {
+                    data_alloc->set(je->big_write.location / dsk.data_block_size, true);
+                }
+            });
+        }, false);
+        if (r != 0)
+        {
+            dsk.close_all();
+            return r;
+        }
     }
     // Trim
     r = dsk.trim_data([&](uint64_t block_num) { return data_alloc->get(block_num); });
