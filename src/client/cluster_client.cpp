@@ -748,7 +748,7 @@ bool cluster_client_t::flush()
             delete sync;
         };
         execute(sync);
-        return op_queue_head == NULL;
+        return op_queue_head == NULL && key_wait_ops.empty();
     }
     bool sync_done = false;
     cluster_op_t *sync = new cluster_op_t;
@@ -827,6 +827,16 @@ void cluster_client_t::execute_internal(cluster_op_t *op)
     // check alignment, readonly flag and so on
     if (!check_rw(op))
     {
+        return;
+    }
+    if (op->opcode == OSD_OP_SYNC && key_wait_ops.size())
+    {
+        // Operations waiting for Vault keys are not in op_queue yet. Park SYNC
+        // with them so it can't overtake an earlier WRITE/DELETE and gets queued
+        // after them once their keys are loaded.
+        dirty_bytes = 0;
+        dirty_ops = 0;
+        key_wait_ops.push_back(op);
         return;
     }
     // CAS writes are simplified: they're not cached, not resliced, not retried, and not part of the regular write queue at all

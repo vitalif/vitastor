@@ -61,14 +61,15 @@ void configure_single_pg_pool(etcd_state_client_mock_t *mock, const char *immedi
     });
 }
 
-int *test_write(cluster_client_t *cli, uint64_t offset, uint64_t len, uint8_t c, std::function<void()> cb = NULL, bool instant = false)
+int *test_write(cluster_client_t *cli, uint64_t offset, uint64_t len, uint8_t c, std::function<void()> cb = NULL, bool instant = false,
+    uint64_t inode = 0x1000000000001)
 {
     printf("Post write %jx+%jx\n", offset, len);
     int *r = new int;
     *r = instant ? -1001 : -1000;
     cluster_op_t *op = new cluster_op_t();
     op->opcode = OSD_OP_WRITE;
-    op->inode = 0x1000000000001;
+    op->inode = inode;
     op->offset = offset;
     op->len = len;
     op->iov.push_back(malloc_or_die(len), len);
@@ -1034,6 +1035,10 @@ void cluster_client_test_t::test_vault()
         { "size", (uint64_t)10*1024*1024*1024 },
         { "enc_key", "vault:key1" },
     });
+    mock->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "testimg2" },
+        { "size", (uint64_t)10*1024*1024*1024 },
+    });
     configure_single_pg_pool(mock);
     mock->resume();
     pretend_connected(cli, 1);
@@ -1103,6 +1108,90 @@ void cluster_client_test_t::test_vault()
     check_op_count(cli, 1, 1);
     pretend_op_completed(cli, find_op(cli, 1, OSD_OP_WRITE, 0, 4096), 0);
     check_completed(r1);
+
+    // SYNC/FLUSH must not overtake a WRITE parked while waiting for its Vault key
+
+    cli->vault_keys.clear();
+    cli->inode_cache.clear();
+    cli->inode_cache_children.clear();
+    cli->key_wait_ops.clear();
+
+    r1 = test_write(cli, 0, 4096, 0x55);
+    check_op_count(cli, 1, 0);
+    assert(cli->vault_key_load_queue == std::vector<std::string>{"vault:key1"});
+    cli->vault_key_load_queue.clear();
+
+    int *r2 = test_sync(cli);
+    // SYNC is parked in key_wait_ops behind the write and must not complete yet
+    assert(*r2 == -1000);
+    check_op_count(cli, 1, 0);
+    assert(cli->key_wait_ops.size() == 2);
+
+    cli->vault_parse_secret("vault:key1", "", json11::Json::object{
+        {"data", json11::Json::object {
+            {"key", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"}
+        }}
+    });
+
+    // The write is sent first; SYNC waits for it
+    can_complete(r1);
+    can_complete(r2);
+    check_op_count(cli, 1, 1);
+    osd_op_t *write_op = find_op(cli, 1, OSD_OP_WRITE, 0, 4096);
+    assert(write_op != NULL);
+    assert(find_op(cli, 1, OSD_OP_SYNC, 0, 0) == NULL);
+    assert(*r2 == -1001);
+    pretend_op_completed(cli, write_op, 0);
+    check_completed(r1);
+
+    // Only now SYNC is sent to the OSD and may complete
+    osd_op_t *sync_op = find_op(cli, 1, OSD_OP_SYNC, 0, 0);
+    assert(sync_op != NULL);
+    assert(*r2 == -1001);
+    pretend_op_completed(cli, sync_op, 0);
+    check_completed(r2);
+
+    // Dirty-limit SYNCs parked behind a Vault key-waiting op must still reset
+    // the dirty budget, otherwise every later write creates another parked SYNC
+    cli->vault_keys.clear();
+    cli->inode_cache.clear();
+    cli->inode_cache_children.clear();
+    cli->key_wait_ops.clear();
+    cli->dirty_bytes = 0;
+    cli->dirty_ops = 0;
+    cli->client_max_dirty_bytes = 1024*1024*1024;
+    cli->client_max_dirty_ops = 2;
+    int *rkey = test_write(cli, 0, 4096, 0x55);
+    assert(cli->key_wait_ops.size() == 1);
+    cli->vault_key_load_queue.clear();
+    std::vector<int*> rwrites;
+    for (int i = 0; i < 6; i++)
+    {
+        int *rw = test_write(cli, 4096*(i+1), 4096, 0x66, NULL, false, 0x1000000000002);
+        can_complete(rw);
+        rwrites.push_back(rw);
+    }
+    int parked_syncs = 0;
+    for (auto op: cli->key_wait_ops)
+        if (op->opcode == OSD_OP_SYNC)
+            parked_syncs++;
+    assert(parked_syncs == 2);
+    can_complete(rkey);
+    cli->vault_parse_secret("vault:key1", "", json11::Json::object{
+        {"data", json11::Json::object {
+            {"key", "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"}
+        }}
+    });
+    while (cli->msgr->osd_peers.at(1)->sent_ops.size())
+    {
+        osd_op_t *op = cli->msgr->osd_peers.at(1)->sent_ops.begin()->second;
+        pretend_op_completed(cli, op, 0);
+    }
+    assert(cli->key_wait_ops.empty());
+    assert(cli->op_queue_head == NULL);
+    for (auto rw: rwrites)
+        delete rw;
+    delete rkey;
 
     // Free client
     delete cli;
