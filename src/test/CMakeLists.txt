@@ -76,6 +76,13 @@ target_link_libraries(test_allocator util)
 add_dependencies(build_tests test_allocator)
 add_test(NAME test_allocator COMMAND test_allocator)
 
+# test_ringloop
+add_executable(test_ringloop EXCLUDE_FROM_ALL test_ringloop.cpp)
+target_link_libraries(test_ringloop util)
+add_dependencies(build_tests test_ringloop)
+add_test(NAME test_ringloop COMMAND test_ringloop)
+set_tests_properties(test_ringloop PROPERTIES SKIP_RETURN_CODE 77)
+
 # test_heap
 add_executable(test_heap
 	EXCLUDE_FROM_ALL

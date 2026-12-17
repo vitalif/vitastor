@@ -177,11 +177,14 @@ unsigned ring_loop_t::save()
 
 void ring_loop_t::restore(unsigned sqe_tail)
 {
-    assert(ring.sq.sqe_tail >= sqe_tail);
-    unsigned inc = (1 << io_uring_sqe_shift(&ring));
-    for (unsigned i = sqe_tail; i < ring.sq.sqe_tail; i += inc)
+    unsigned shift = io_uring_sqe_shift(&ring);
+    // sqe_tail is a wrapping 32-bit counter, so use the modulo difference
+    unsigned count = ring.sq.sqe_tail - sqe_tail;
+    assert(count <= ring.sq.ring_entries);
+    for (unsigned i = 0; i < count; i++)
     {
-        free_ring_data.push_back(((ring_data_t*)ring.sq.sqes[i & *ring.sq.kring_mask].user_data) - ring_datas.data());
+        unsigned pos = sqe_tail + i;
+        free_ring_data.push_back(((ring_data_t*)ring.sq.sqes[(pos & *ring.sq.kring_mask) << shift].user_data) - ring_datas.data());
     }
     ring.sq.sqe_tail = sqe_tail;
 }
@@ -191,8 +194,8 @@ unsigned ring_loop_t::space_left()
     struct io_uring_sq *sq = &ring.sq;
     unsigned int head = io_uring_smp_load_acquire(sq->khead);
     unsigned int next = sq->sqe_tail + 1;
-    int left = (*sq->kring_entries - (next - head)) >> io_uring_sqe_shift(&ring);
-    if (left > free_ring_data.size())
+    int left = *sq->kring_entries - (next - head);
+    if (left > (int)free_ring_data.size())
     {
         // return min(sqes left, ring_datas left)
         return free_ring_data.size();
