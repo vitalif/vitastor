@@ -624,16 +624,16 @@ void cluster_client_t::on_load_pgs_hook(bool success)
         pg_counts[pool_item.first] = pool_item.second.real_pg_count;
     }
     pgs_loaded = true;
-    for (auto fn: on_ready_hooks)
-    {
-        fn();
-    }
-    on_ready_hooks.clear();
     for (auto op: offline_ops)
     {
         execute(op);
     }
     offline_ops.clear();
+    for (auto fn: on_ready_hooks)
+    {
+        fn();
+    }
+    on_ready_hooks.clear();
     continue_ops();
 }
 

@@ -1599,6 +1599,48 @@ void test_cas_cross_object()
     printf("[ok] CAS over two objects test\n");
 }
 
+static void test_on_ready_after_offline_ops()
+{
+    json11::Json config;
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int fd, bool wr, std::function<void(int, int)> callback){});
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, config, std::unique_ptr<etcd_state_client_t>(mock));
+
+    int *r1 = test_write(cli, 0, 4096, 0x55);
+    int *rsync = NULL;
+    bool hook_flush = true;
+    bool sync_done_in_hook = false;
+    cli->on_ready([&]()
+    {
+        hook_flush = cli->flush();
+        rsync = test_sync(cli);
+        sync_done_in_hook = (*rsync == 1);
+    });
+
+    configure_single_pg_pool(mock);
+    mock->resume();
+    assert(rsync != NULL);
+    // The offline write must already be queued when ready hooks run
+    assert(!hook_flush);
+    assert(!sync_done_in_hook);
+
+    pretend_connected(cli, 1);
+    check_op_count(cli, 1, 1);
+    can_complete(r1);
+    pretend_op_completed(cli, find_op(cli, 1, OSD_OP_WRITE, 0, 4096), 0);
+    check_completed(r1);
+    check_op_count(cli, 1, 1);
+    can_complete(rsync);
+    pretend_op_completed(cli, find_op(cli, 1, OSD_OP_SYNC, 0, 0), 0);
+    check_completed(rsync);
+
+    delete cli;
+    delete tfd;
+    printf("[ok] on_ready after offline_ops test\n");
+}
+
 int main(int narg, char *args[])
 {
     test1();
@@ -1619,5 +1661,6 @@ int main(int narg, char *args[])
     test_snapshot_over_nonexistent_pool();
     test_list_wait_active_timeout();
     test_list_pool_without_pgs();
+    test_on_ready_after_offline_ops();
     return 0;
 }
