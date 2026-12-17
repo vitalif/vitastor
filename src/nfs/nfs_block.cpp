@@ -873,6 +873,15 @@ static int block_nfs3_rename_proc(void *opaque, rpc_op_t *rop)
         if (new_is_file && old_is_file)
             break;
     }
+    if (old_name == new_name && (old_is_dir || old_is_file))
+    {
+        // Renaming an entry to itself is a no-op, don't remove it before renaming
+        RENAME3res *reply = (RENAME3res*)rop->reply;
+        *reply = (RENAME3res){ .status = NFS3_OK };
+        reply->resok = (RENAME3resok){};
+        rpc_queue_reply(rop);
+        return 0;
+    }
     if (old_is_dir)
     {
         // Check that destination is not a file
