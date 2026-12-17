@@ -48,6 +48,16 @@ static uint64_t get_ui64(const v8::Local<v8::Value> & val)
     return Nan::To<int64_t>(val).FromJust();
 }
 
+static bool check_callback(const v8::Local<v8::Value> & val)
+{
+    if (!val->IsFunction())
+    {
+        Nan::ThrowError("callback must be a function");
+        return false;
+    }
+    return true;
+}
+
 //////////////////////////////////////////////////
 // NodeVitastor
 //////////////////////////////////////////////////
@@ -69,6 +79,11 @@ NodeVitastor::~NodeVitastor()
 NAN_METHOD(NodeVitastor::Create)
 {
     TRACE("NodeVitastor::Create");
+    if (info.Length() < 1 || !info[0]->IsObject())
+    {
+        Nan::ThrowError("Client({ ...config }) expects a configuration object");
+        return;
+    }
     v8::Local<v8::Object> jsParams = info[0].As<v8::Object>();
     v8::Local<v8::Array> keys = Nan::GetOwnPropertyNames(jsParams).ToLocalChecked();
     std::vector<std::string> cfg;
@@ -127,6 +142,8 @@ void NodeVitastor::on_io_readable(uv_poll_t* handle, int status, int revents)
 
 NodeVitastorRequest* NodeVitastor::get_read_request(const Nan::FunctionCallbackInfo<v8::Value> & info, int argpos)
 {
+    if (!check_callback(info[argpos+2]))
+        return NULL;
     uint64_t offset = get_ui64(info[argpos+0]);
     uint64_t len = get_ui64(info[argpos+1]);
     uint8_t *buf = (uint8_t*)malloc(len);
@@ -150,7 +167,10 @@ NAN_METHOD(NodeVitastor::Read)
 {
     TRACE("NodeVitastor::Read");
     if (info.Length() < 5)
+    {
         Nan::ThrowError("Not enough arguments to read(pool, inode, offset, length, callback(err, buffer, version))");
+        return;
+    }
 
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
 
@@ -158,6 +178,8 @@ NAN_METHOD(NodeVitastor::Read)
     uint64_t inode = get_ui64(info[1]);
 
     auto req = self->get_read_request(info, 2);
+    if (!req)
+        return;
 
     self->Ref();
     vitastor_c_read(self->c, ((pool << (64-POOL_ID_BITS)) | inode), req->offset, req->len, &req->iov, 1, on_read_finish, req);
@@ -183,6 +205,8 @@ NodeVitastorRequest* NodeVitastor::get_write_request(const Nan::FunctionCallback
         argpos++;
     }
 
+    if (!check_callback(info[argpos+2]))
+        return NULL;
     auto req = new NodeVitastorRequest(this, info[argpos+2].As<v8::Function>());
 
     req->offset = offset;
@@ -218,7 +242,10 @@ NAN_METHOD(NodeVitastor::Write)
 {
     TRACE("NodeVitastor::Write");
     if (info.Length() < 5)
+    {
         Nan::ThrowError("Not enough arguments to write(pool, inode, offset, buf: Buffer | Buffer[], { version }?, callback(err))");
+        return;
+    }
 
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
 
@@ -226,6 +253,8 @@ NAN_METHOD(NodeVitastor::Write)
     uint64_t inode = get_ui64(info[1]);
 
     auto req = self->get_write_request(info, 2);
+    if (!req)
+        return;
 
     self->Ref();
     vitastor_c_write(self->c, ((pool << (64-POOL_ID_BITS)) | inode), req->offset, req->len, req->version,
@@ -254,6 +283,8 @@ NodeVitastorRequest* NodeVitastor::get_delete_request(const Nan::FunctionCallbac
         argpos++;
     }
 
+    if (!check_callback(info[argpos+2]))
+        return NULL;
     auto req = new NodeVitastorRequest(this, info[argpos+2].As<v8::Function>());
 
     req->offset = offset;
@@ -268,7 +299,10 @@ NAN_METHOD(NodeVitastor::Delete)
 {
     TRACE("NodeVitastor::Delete");
     if (info.Length() < 5)
+    {
         Nan::ThrowError("Not enough arguments to delete(pool, inode, offset, length, { version }?, callback(err))");
+        return;
+    }
 
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
 
@@ -276,6 +310,8 @@ NAN_METHOD(NodeVitastor::Delete)
     uint64_t inode = get_ui64(info[1]);
 
     auto req = self->get_delete_request(info, 2);
+    if (!req)
+        return;
 
     self->Ref();
     vitastor_c_delete(self->c, ((pool << (64-POOL_ID_BITS)) | inode), req->offset, req->len, req->version,
@@ -290,7 +326,12 @@ NAN_METHOD(NodeVitastor::Sync)
 {
     TRACE("NodeVitastor::Sync");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to sync(callback(err))");
+        return;
+    }
+    if (!check_callback(info[0]))
+        return;
 
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
 
@@ -308,7 +349,12 @@ NAN_METHOD(NodeVitastor::ReadBitmap)
 {
     TRACE("NodeVitastor::ReadBitmap");
     if (info.Length() < 6)
+    {
         Nan::ThrowError("Not enough arguments to read_bitmap(pool, inode, offset, length, with_parents, callback(err, bitmap_buffer))");
+        return;
+    }
+    if (!check_callback(info[5]))
+        return;
 
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
 
@@ -342,7 +388,12 @@ NAN_METHOD(NodeVitastor::OnReady)
 {
     TRACE("NodeVitastor::OnReady");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to on_ready(callback(err))");
+        return;
+    }
+    if (!check_callback(info[0]))
+        return;
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
     auto req = new NodeVitastorRequest(self, info[0].As<v8::Function>());
     self->Ref();
@@ -369,7 +420,10 @@ NAN_METHOD(NodeVitastor::GetMinIoSize)
 {
     TRACE("NodeVitastor::GetMinIoSize");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to get_min_io_size(pool_id)");
+        return;
+    }
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
     uint64_t pool = get_ui64(info[0]);
     info.GetReturnValue().Set(Nan::New<v8::Number>(vitastor_c_inode_get_bitmap_granularity(self->c, INODE_WITH_POOL(pool, 1))));
@@ -380,7 +434,10 @@ NAN_METHOD(NodeVitastor::GetMaxAtomicWriteSize)
 {
     TRACE("NodeVitastor::GetMaxAtomicWriteSize");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to get_max_atomic_write_size(pool_id)");
+        return;
+    }
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
     uint64_t pool = get_ui64(info[0]);
     info.GetReturnValue().Set(Nan::New<v8::Number>(vitastor_c_inode_get_block_size(self->c, INODE_WITH_POOL(pool, 1))));
@@ -391,7 +448,10 @@ NAN_METHOD(NodeVitastor::GetImmediateCommit)
 {
     TRACE("NodeVitastor::GetImmediateCommit");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to get_immediate_commit(pool_id)");
+        return;
+    }
     NodeVitastor* self = Nan::ObjectWrap::Unwrap<NodeVitastor>(info.This());
     uint64_t pool = get_ui64(info[0]);
     info.GetReturnValue().Set(Nan::New<v8::Number>(vitastor_c_inode_get_immediate_commit(self->c, INODE_WITH_POOL(pool, 1))));
@@ -479,7 +539,15 @@ NAN_METHOD(NodeVitastorImage::Create)
 {
     TRACE("NodeVitastorImage::Create");
     if (info.Length() < 2)
+    {
         Nan::ThrowError("Not enough arguments to Image(client, name)");
+        return;
+    }
+    if (!info[0]->IsObject() || !info[1]->IsString())
+    {
+        Nan::ThrowError("Image(client, name) expects a Client and a string name");
+        return;
+    }
 
     v8::Local<v8::Object> parent = info[0].As<v8::Object>();
     std::string name = std::string(*Nan::Utf8String(info[1].As<v8::String>()));
@@ -516,11 +584,16 @@ NAN_METHOD(NodeVitastorImage::Read)
 {
     TRACE("NodeVitastorImage::Read");
     if (info.Length() < 3)
+    {
         Nan::ThrowError("Not enough arguments to read(offset, length, callback(err, buffer, version))");
+        return;
+    }
 
     NodeVitastorImage* img = Nan::ObjectWrap::Unwrap<NodeVitastorImage>(info.This());
 
     auto req = img->cli->get_read_request(info, 0);
+    if (!req)
+        return;
     req->img = img;
     req->op = NODE_VITASTOR_READ;
 
@@ -532,11 +605,16 @@ NAN_METHOD(NodeVitastorImage::Write)
 {
     TRACE("NodeVitastorImage::Write");
     if (info.Length() < 3)
+    {
         Nan::ThrowError("Not enough arguments to write(offset, buf: Buffer | Buffer[], { version }?, callback(err))");
+        return;
+    }
 
     NodeVitastorImage* img = Nan::ObjectWrap::Unwrap<NodeVitastorImage>(info.This());
 
     auto req = img->cli->get_write_request(info, 0);
+    if (!req)
+        return;
     req->img = img;
     req->op = NODE_VITASTOR_WRITE;
 
@@ -548,11 +626,16 @@ NAN_METHOD(NodeVitastorImage::Delete)
 {
     TRACE("NodeVitastorImage::Delete");
     if (info.Length() < 3)
+    {
         Nan::ThrowError("Not enough arguments to delete(offset, length, { version }?, callback(err))");
+        return;
+    }
 
     NodeVitastorImage* img = Nan::ObjectWrap::Unwrap<NodeVitastorImage>(info.This());
 
     auto req = img->cli->get_delete_request(info, 0);
+    if (!req)
+        return;
     req->img = img;
     req->op = NODE_VITASTOR_DELETE;
 
@@ -564,7 +647,12 @@ NAN_METHOD(NodeVitastorImage::Sync)
 {
     TRACE("NodeVitastorImage::Sync");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to sync(callback(err))");
+        return;
+    }
+    if (!check_callback(info[0]))
+        return;
 
     NodeVitastorImage* img = Nan::ObjectWrap::Unwrap<NodeVitastorImage>(info.This());
 
@@ -580,7 +668,12 @@ NAN_METHOD(NodeVitastorImage::ReadBitmap)
 {
     TRACE("NodeVitastorImage::ReadBitmap");
     if (info.Length() < 4)
+    {
         Nan::ThrowError("Not enough arguments to read_bitmap(offset, length, with_parents, callback(err, bitmap_buffer))");
+        return;
+    }
+    if (!check_callback(info[3]))
+        return;
 
     NodeVitastorImage* img = Nan::ObjectWrap::Unwrap<NodeVitastorImage>(info.This());
 
@@ -603,7 +696,12 @@ NAN_METHOD(NodeVitastorImage::GetInfo)
 {
     TRACE("NodeVitastorImage::GetInfo");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to get_info(callback({ num, name, size, parent_id?, readonly?, meta?, mod_revision, block_size, bitmap_granularity, immediate_commit }))");
+        return;
+    }
+    if (!check_callback(info[0]))
+        return;
 
     NodeVitastorImage* img = Nan::ObjectWrap::Unwrap<NodeVitastorImage>(info.This());
 
@@ -760,7 +858,15 @@ NAN_METHOD(NodeVitastorKV::Create)
 {
     TRACE("NodeVitastorKV::Create");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to new KV(client)");
+        return;
+    }
+    if (!info[0]->IsObject())
+    {
+        Nan::ThrowError("KV(client) expects a Client");
+        return;
+    }
 
     v8::Local<v8::Object> parent = info[0].As<v8::Object>();
     NodeVitastor *cli = Nan::ObjectWrap::Unwrap<NodeVitastor>(parent);
@@ -787,7 +893,12 @@ NAN_METHOD(NodeVitastorKV::Open)
 {
     TRACE("NodeVitastorKV::Open");
     if (info.Length() < 4)
+    {
         Nan::ThrowError("Not enough arguments to open(pool_id, inode_num, { ...config }, callback(err))");
+        return;
+    }
+    if (!check_callback(info[3]))
+        return;
 
     NodeVitastorKV* kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(info.This());
 
@@ -825,7 +936,12 @@ NAN_METHOD(NodeVitastorKV::Close)
 {
     TRACE("NodeVitastorKV::Close");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to close(callback(err))");
+        return;
+    }
+    if (!check_callback(info[0]))
+        return;
 
     NodeVitastorKV* kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(info.This());
 
@@ -850,7 +966,10 @@ NAN_METHOD(NodeVitastorKV::SetConfig)
 {
     TRACE("NodeVitastorKV::SetConfig");
     if (info.Length() < 1)
+    {
         Nan::ThrowError("Not enough arguments to set_config({ ...config })");
+        return;
+    }
 
     NodeVitastorKV* kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(info.This());
 
@@ -881,6 +1000,8 @@ NAN_METHOD(NodeVitastorKV::GetSize)
 
 void NodeVitastorKV::get_impl(const Nan::FunctionCallbackInfo<v8::Value> & info, bool allow_cache)
 {
+    if (!check_callback(info[1]))
+        return;
     NodeVitastorKV* kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(info.This());
 
     // FIXME: Handle Buffer too
@@ -910,7 +1031,10 @@ NAN_METHOD(NodeVitastorKV::Get)
 {
     TRACE("NodeVitastorKV::Get");
     if (info.Length() < 2)
+    {
         Nan::ThrowError("Not enough arguments to get(key, callback(err, value))");
+        return;
+    }
     get_impl(info, false);
 }
 
@@ -919,7 +1043,10 @@ NAN_METHOD(NodeVitastorKV::GetCached)
 {
     TRACE("NodeVitastorKV::GetCached");
     if (info.Length() < 2)
+    {
         Nan::ThrowError("Not enough arguments to get_cached(key, callback(err, value))");
+        return;
+    }
     get_impl(info, true);
 }
 
@@ -943,7 +1070,12 @@ NAN_METHOD(NodeVitastorKV::Set)
 {
     TRACE("NodeVitastorKV::Set");
     if (info.Length() < 3)
+    {
         Nan::ThrowError("Not enough arguments to set(key, value, callback(err), cas_compare(old_value)?)");
+        return;
+    }
+    if (!check_callback(info[2]))
+        return;
 
     NodeVitastorKV* kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(info.This());
 
@@ -983,7 +1115,12 @@ NAN_METHOD(NodeVitastorKV::Del)
 {
     TRACE("NodeVitastorKV::Del");
     if (info.Length() < 2)
+    {
         Nan::ThrowError("Not enough arguments to del(key, callback(err), cas_compare(old_value)?)");
+        return;
+    }
+    if (!check_callback(info[1]))
+        return;
 
     NodeVitastorKV* kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(info.This());
 
@@ -1050,6 +1187,11 @@ NAN_METHOD(NodeVitastorKV::List)
 NAN_METHOD(NodeVitastorKVListing::Create)
 {
     TRACE("NodeVitastorKVListing::Create");
+    if (info.Length() < 1 || !info[0]->IsObject())
+    {
+        Nan::ThrowError("KVListing(client) expects a KV");
+        return;
+    }
 
     v8::Local<v8::Object> parent = info[0].As<v8::Object>();
     NodeVitastorKV *kv = Nan::ObjectWrap::Unwrap<NodeVitastorKV>(parent);
@@ -1094,6 +1236,8 @@ NAN_METHOD(NodeVitastorKVListing::Next)
 
     if (info.Length() > 0)
     {
+        if (!check_callback(info[0]))
+            return;
         if (list->iter)
         {
             delete list->iter;
