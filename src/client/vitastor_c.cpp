@@ -421,9 +421,10 @@ void vitastor_c_sync(vitastor_c *client, VitastorIOHandler cb, void *opaque)
 
 void vitastor_c_watch_inode(vitastor_c *client, char *image, VitastorIOHandler cb, void *opaque)
 {
+    std::string image_name = image;
     client->cli->on_ready([=]()
     {
-        auto watch = client->cli->st_cli->watch_inode(std::string(image));
+        auto watch = client->cli->st_cli->watch_inode(image_name);
         cb(opaque, (long)watch);
     });
     if (client->ringloop)
@@ -434,9 +435,10 @@ void vitastor_c_watch_inode(vitastor_c *client, char *image, VitastorIOHandler c
 
 void vitastor_c_watch_image(vitastor_c *client, char *image, VitastorIOHandler cb, void *opaque)
 {
+    std::string image_name = image;
     client->cli->on_ready([=]()
     {
-        inode_watch_t *watch = client->cli->st_cli->watch_inode(std::string(image));
+        inode_watch_t *watch = client->cli->st_cli->watch_inode(image_name);
         cb(opaque, (long)watch);
         watch->callback = [cb, opaque](inode_watch_t *watch)
         {
