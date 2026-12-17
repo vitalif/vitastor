@@ -4422,6 +4422,77 @@ void test_tombstone_replicated_roles()
     printf("test_tombstone_replicated_roles passed\n");
 }
 
+// A partially failed tombstone delete calls register_tombstone(), which
+// already releases the delete's pin on the object state. The error path then
+// dereferenced the same state again, underflowing ref_count (or freeing a
+// state still pinned by a concurrent read). Two degraded objects share one
+// state entry, so after deleting one the shared state must stay alive with
+// ref_count 0, not wrap around.
+void test_tombstone_delete_partial_error_state_ref()
+{
+    printf("test_tombstone_delete_partial_error_state_ref\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+    f.bs->tombstones = true;
+    f.connect_peer(2);
+
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    object_id oid_a = { .inode = inode, .stripe = 0 };
+    object_id oid_b = { .inode = inode, .stripe = 131072 };
+    // Both objects exist only on OSD 1 -> degraded, sharing one state entry
+    f.reply_local_list({ { oid_a, 1 }, { oid_b, 1 } }, 2);
+    f.reply_peer_list(2, {}, 0);
+    f.pump();
+    pg_t &pg = f.pg(1, 1);
+    assert(pg.state == (PG_ACTIVE | PG_HAS_DEGRADED));
+    assert(pg.enable_tombstones);
+    pg_osd_set_state_t *st = find_object_state(pg, oid_a);
+    assert(st && st == find_object_state(pg, oid_b));
+    assert(st->object_count == 2 && st->ref_count == 0);
+
+    int64_t retval = -1;
+    auto *del = new osd_op_t();
+    del->op_type = OSD_OP_IN;
+    del->client_id = 0;
+    del->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    del->req.rw.header.id = 1;
+    del->req.rw.header.opcode = OSD_OP_DELETE;
+    del->req.rw.inode = inode;
+    del->req.rw.offset = oid_a.stripe;
+    del->req.rw.len = 0;
+    del->callback = [&retval](osd_op_t *op) { retval = op->reply.hdr.retval; };
+    f.exec(del);
+    f.bs_zero_read_ok(1);
+    auto *bt = f.bs->take(BS_OP_TOMBSTONE);
+    uint64_t tomb_ver = ((uint64_t)pg.epoch << (64-PG_EPOCH_BITS)) | 1;
+    assert(bt->version == tomb_ver);
+    // Fail the local tombstone and succeed on the peer: one tombstone copy is
+    // written, so register_tombstone() runs on the partial-error path
+    bt->retval = -ENOSPC;
+    bt->callback(bt);
+    auto *pt = f.peer_take(2, OSD_OP_SEC_TOMBSTONE);
+    assert(pt->req.sec_del.version == tomb_ver);
+    f.peer_complete(pt, 0);
+    assert(retval == -ENOSPC);
+    assert(pg.inflight == 0);
+
+    st = find_object_state(pg, oid_b);
+    assert(st && st->object_count == 1);
+    assert(st->ref_count == 0);
+    delete del;
+    printf("test_tombstone_delete_partial_error_state_ref passed\n");
+}
+
 // The inline cleanup inside the delete machine must follow the order:
 // tombstone records first, then misplaced copies (copies outside the current
 // set), then the tombstone records themselves. The reply waits for all of it
@@ -6891,6 +6962,7 @@ int main(int narg, char *args[])
     test_read_eio_retries_when_mark_reuses_state();
     test_tombstone_object_counters();
     test_tombstone_replicated_roles();
+    test_tombstone_delete_partial_error_state_ref();
     test_tombstone_inline_misplaced();
     test_tombstone_forget_counters();
     test_peering_yields_after_repeer();
