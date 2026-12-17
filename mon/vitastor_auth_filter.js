@@ -283,6 +283,11 @@ class VitastorAuthFilter
         }
         if (userInfo.type == 'client')
         {
+            // Read own user record so clients can learn their groups
+            if (key == '/config/user/' + userInfo.name)
+            {
+                return true;
+            }
             // Image permissions
             if (key.substr(0, 14) == '/config/inode/')
             {
