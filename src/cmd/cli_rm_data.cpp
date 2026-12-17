@@ -197,10 +197,13 @@ struct rm_inode_t
             {
                 fprintf(stderr, "\n");
             }
-            if (fallback_pgs.size() && !parent->json_output)
+            if (fallback_pgs.size())
             {
-                fprintf(stderr, "Warning: some OSDs don't indicate left_on_dead PG OSDs"
-                    " in delete replies, falling back to simpler checks\n");
+                if (!parent->json_output)
+                {
+                    fprintf(stderr, "Warning: some OSDs don't indicate left_on_dead PG OSDs"
+                        " in delete replies, falling back to simpler checks\n");
+                }
                 auto pool_it = parent->cli->st_cli->pool_config.find(pool_id);
                 if (pool_it != parent->cli->st_cli->pool_config.end())
                 {
