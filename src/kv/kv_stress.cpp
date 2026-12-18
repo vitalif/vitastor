@@ -331,11 +331,11 @@ void kv_test_t::run(json11::Json cfg)
 
 static const char *base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789@+/";
 
-std::string random_str(int len)
+std::string random_str(uint64_t len)
 {
     std::string str;
     str.resize(len);
-    for (int i = 0; i < len; i++)
+    for (uint64_t i = 0; i < len; i++)
     {
         str[i] = base64_chars[lrand48() % 64];
     }
