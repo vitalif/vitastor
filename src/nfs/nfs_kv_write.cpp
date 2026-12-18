@@ -826,7 +826,7 @@ resume_1:
         cb(st->res == 0 ? -EINVAL : st->res);
         return;
     }
-    if (st->proxy->enforce_perms && !kv_is_accessible(st->rop->auth_sys, st->ientry, ACCESS3_MODIFY))
+    if (st->rop && st->proxy->enforce_perms && !kv_is_accessible(st->rop->auth_sys, st->ientry, ACCESS3_MODIFY))
     {
         auto cb = std::move(st->cb);
         cb(-EACCES);
