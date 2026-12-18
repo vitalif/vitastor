@@ -231,21 +231,17 @@ resume_3:
                 goto retry_1;
             }
         }
-        deref_object_state(pg, &op_data->object_state, true);
         cur_op->reply.hdr.retval = op_data->errcode;
         goto continue_others;
     }
     if (!(pg.state & PG_ACTIVE))
     {
-        // FIXME: Move cleanup to op_data destructor
-        deref_object_state(pg, &op_data->object_state, true);
         pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
         return;
     }
     // Check CAS version
     if (cur_op->req.rw.version && op_data->fact_ver != (cur_op->req.rw.version-1))
     {
-        deref_object_state(pg, &op_data->object_state, true);
         cur_op->reply.hdr.retval = -EINTR;
         cur_op->reply.rw.version = op_data->fact_ver;
         goto continue_others;
@@ -298,7 +294,6 @@ resume_10:
     if (!(pg.state & PG_ACTIVE))
     {
         pg.ver_override.erase(op_data->oid);
-        deref_object_state(pg, &op_data->object_state, true);
         pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
         return;
     }
@@ -314,7 +309,6 @@ resume_5:
     if (!(pg.state & PG_ACTIVE))
     {
         pg.ver_override.erase(op_data->oid);
-        deref_object_state(pg, &op_data->object_state, true);
         pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
         return;
     }
@@ -351,7 +345,6 @@ resume_12:
             }
         }
         pg.ver_override.erase(op_data->oid);
-        deref_object_state(pg, &op_data->object_state, true);
         cur_op->reply.hdr.retval = op_data->errcode;
         goto continue_others;
     }
@@ -418,13 +411,11 @@ resume_7:
     }
     if (op_data->errors > 0)
     {
-        deref_object_state(pg, &op_data->object_state, true);
         cur_op->reply.hdr.retval = op_data->errcode;
         goto continue_others;
     }
     if (!(pg.state & PG_ACTIVE))
     {
-        deref_object_state(pg, &op_data->object_state, true);
         pg_cancel_write_queue(pg, cur_op, op_data->oid, -EPIPE);
         return;
     }

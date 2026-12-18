@@ -266,11 +266,6 @@ void osd_t::finish_read_op(osd_op_t *cur_op, int64_t retval)
 {
     osd_primary_op_data_t *op_data = cur_op->op_data;
     osd_op_t *next_op = NULL;
-    if (op_data && op_data->pg && op_data->object_state)
-    {
-        // Release the pin taken at resume_0
-        deref_object_state(*op_data->pg, &op_data->object_state, true);
-    }
     if (op_data && op_data->pg)
     {
         auto next_it = op_data->pg->write_queue.find(op_data->oid);
@@ -909,15 +904,18 @@ bool osd_t::remove_object_from_state(object_id & oid, pg_osd_set_state_t **objec
 
 void osd_t::deref_object_state(pg_t & pg, pg_osd_set_state_t **object_state, bool deref)
 {
-    if (*object_state)
+    pg_osd_set_state_t *st = *object_state;
+    if (st)
     {
         if (deref)
         {
-            (*object_state)->ref_count--;
+            // The pin goes away with the pointer, so a repeated deref is a no-op
+            st->ref_count--;
+            *object_state = NULL;
         }
-        if (!(*object_state)->object_count && !(*object_state)->ref_count)
+        if (!st->object_count && !st->ref_count)
         {
-            pg.state_dict.erase((*object_state)->osd_set);
+            pg.state_dict.erase(st->osd_set);
             *object_state = NULL;
         }
     }

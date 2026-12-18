@@ -878,11 +878,5 @@ resume_4:
         free(cur_op->op_data->scrub_parts);
         cur_op->op_data->scrub_parts = NULL;
     }
-    if (cur_op->op_data->object_state)
-    {
-        // Release the pin taken when the state was attached
-        deref_object_state(*cur_op->op_data->pg, &cur_op->op_data->object_state, true);
-        cur_op->op_data->object_state = NULL;
-    }
     finish_op(cur_op, cur_op->op_data->errcode);
 }

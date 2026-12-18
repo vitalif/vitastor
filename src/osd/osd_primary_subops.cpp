@@ -78,6 +78,8 @@ void osd_t::finish_op(osd_op_t *cur_op, int retval)
         if (cur_op->op_data->pg)
         {
             auto & pg = *cur_op->op_data->pg;
+            // Before rm_inflight(): it may reset the PG and free its state_dict
+            deref_object_state(pg, &cur_op->op_data->object_state, true);
             rm_inflight(pg);
         }
         // The machine may leave the finished subop array behind - it's the last

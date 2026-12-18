@@ -4071,6 +4071,72 @@ void test_legacy_delete_version()
     printf("test_legacy_delete_version passed\n");
 }
 
+// A partial write to an incomplete object is refused with -EIO and must not keep its pin on the object state
+void test_partial_write_to_incomplete_object(bool ec)
+{
+    printf("test_partial_write_to_incomplete_object(%s)\n", ec ? "ec" : "replicated");
+
+    osd_test_fixture_t f;
+    if (ec)
+        f.configure_ec_pool(2, 1);
+    else
+        f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1, { { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", ec ? 2 : 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    object_id oid = { .inode = inode, .stripe = 0 };
+    osd_op_t *rec = NULL;
+    if (ec)
+    {
+        // Only one part of the two needed
+        f.connect_peer(1);
+        f.connect_peer(3);
+        f.reply_peer_list(1, {}, 0);
+        f.reply_local_list({ { { inode, 1 }, 1 } }, 1);
+        f.reply_peer_list(3, {}, 0);
+        f.pump();
+    }
+    else
+    {
+        // Recovery gets ENOENT from the only copy
+        f.connect_peer(2);
+        f.reply_local_list({ { oid, 1 } }, 1);
+        f.reply_peer_list(2, {}, 0);
+        f.pump();
+        rec = make_write_op(inode, 0, 0, 0);
+        rec->callback = [](osd_op_t *op) { assert(op->reply.hdr.retval == -EIO); };
+        f.exec(rec);
+        auto *rec_read = f.bs->take(BS_OP_READ);
+        rec_read->retval = -ENOENT;
+        rec_read->callback(rec_read);
+        f.pump();
+    }
+    pg_t & pg = f.pg(1, 1);
+    assert(pg.state == (PG_ACTIVE|PG_HAS_INCOMPLETE));
+
+    auto *write = make_write_op(inode, 0, 4096, 0xab);
+    int retval = 1;
+    write->callback = [&retval](osd_op_t *op) { retval = op->reply.hdr.retval; };
+    f.exec(write);
+    f.pump();
+    assert(retval == -EIO);
+    assert(pg.inflight == 0);
+    auto *st = find_object_state(pg, oid);
+    assert(st && st->object_count == 1);
+    assert(st->ref_count == 0);
+
+    delete write;
+    delete rec;
+    printf("test_partial_write_to_incomplete_object(%s) passed\n", ec ? "ec" : "replicated");
+}
+
 // A repeated delete of an already deleted object must succeed as a no-op.
 // The fact-version read of the repeat sees ENOENT - that must resolve to
 // "nothing to delete", not to an error.
@@ -6777,6 +6843,8 @@ int main(int narg, char *args[])
     test_partial_write_to_misplaced_object();
     test_partial_write_object_state_refs();
     test_legacy_delete_version();
+    test_partial_write_to_incomplete_object(false);
+    test_partial_write_to_incomplete_object(true);
     test_repeated_delete_is_noop();
     test_read_enoent_waits_behind_running_delete();
     test_read_enoent_without_racing_op_marks_corrupted();
