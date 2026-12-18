@@ -438,6 +438,18 @@ void disk_tool_t::dump_journal_entry(int num, journal_entry *je, bool json)
 
 int disk_tool_t::write_json_journal(json11::Json entries)
 {
+    if (dsk.journal_block_size < DIRECT_IO_ALIGNMENT ||
+        (dsk.journal_block_size % DIRECT_IO_ALIGNMENT) ||
+        dsk.journal_block_size > MAX_DATA_BLOCK_SIZE)
+    {
+        fprintf(stderr, "Invalid journal block size\n");
+        return 1;
+    }
+    if (new_journal_len < 2*dsk.journal_block_size)
+    {
+        fprintf(stderr, "Error: journal is too small for header and entry blocks\n");
+        return 1;
+    }
     new_journal_buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, new_journal_len);
     new_journal_ptr = new_journal_buf;
     new_journal_data = new_journal_ptr + dsk.journal_block_size;
@@ -464,8 +476,10 @@ int disk_tool_t::write_json_journal(json11::Json entries)
         .csum_block_size = dsk.csum_block_size,
     };
     ((journal_entry*)new_journal_buf)->crc32 = je_crc32((journal_entry*)new_journal_buf);
-    new_journal_ptr += dsk.journal_block_size;
-    new_journal_data = new_journal_ptr+dsk.journal_block_size;
+    uint64_t entry_block_off = dsk.journal_block_size;
+    uint64_t data_off = entry_block_off + dsk.journal_block_size;
+    new_journal_ptr = new_journal_buf + entry_block_off;
+    new_journal_data = new_journal_buf + data_off;
     new_journal_in_pos = 0;
     for (const auto & rec: entries.array_items())
     {
@@ -480,10 +494,10 @@ int disk_tool_t::write_json_journal(json11::Json entries)
             continue;
         uint32_t offset = (uint32_t)rec["offset"].uint64_value();
         uint32_t len = (uint32_t)rec["len"].uint64_value();
-        uint32_t data_csum_blocks = !dsk.data_csum_type || !len ? 0 :
-            (((offset + len - 1)/dsk.csum_block_size - offset/dsk.csum_block_size + 1));
-        uint32_t data_csum_size = data_csum_blocks*(dsk.data_csum_type & 0xFF);
-        uint32_t entry_size = (type == JE_START
+        uint64_t data_csum_blocks = !dsk.data_csum_type || !len ? 0 :
+            ((((uint64_t)offset + len - 1)/dsk.csum_block_size - offset/dsk.csum_block_size + 1));
+        uint64_t data_csum_size = data_csum_blocks*(dsk.data_csum_type & 0xFF);
+        uint64_t entry_size = (type == JE_START
             ? sizeof(journal_entry_start)
             : (type == JE_SMALL_WRITE || type == JE_SMALL_WRITE_INSTANT
                 ? sizeof(journal_entry_small_write) + dsk.clean_entry_bitmap_size + data_csum_size
@@ -491,28 +505,28 @@ int disk_tool_t::write_json_journal(json11::Json entries)
                     ? sizeof(journal_entry_big_write) + dsk.clean_entry_bitmap_size +
                         (dsk.data_csum_type ? rec["len"].uint64_value()/dsk.csum_block_size*(dsk.data_csum_type & 0xFF) : 0)
                     : sizeof(journal_entry_del))));
+        if (entry_size > dsk.journal_block_size)
+        {
+            fprintf(stderr, "Error: journal entry too large (%ju bytes)\n", entry_size);
+            free(new_journal_buf);
+            return 1;
+        }
         if (dsk.journal_block_size < new_journal_in_pos + entry_size)
         {
-            new_journal_ptr = new_journal_data;
-            if (new_journal_ptr-new_journal_buf >= new_journal_len)
-            {
-                fprintf(stderr, "Error: entries don't fit to the new journal\n");
-                free(new_journal_buf);
-                return 1;
-            }
-            new_journal_data = new_journal_ptr+dsk.journal_block_size;
+            entry_block_off = data_off;
+            data_off = entry_block_off + dsk.journal_block_size;
             new_journal_in_pos = 0;
-            if (dsk.journal_block_size < entry_size)
-            {
-                fprintf(stderr, "Error: journal entry too large (%u bytes)\n", entry_size);
-                free(new_journal_buf);
-                return 1;
-            }
         }
-        journal_entry *ne = (journal_entry*)(new_journal_ptr + new_journal_in_pos);
+        if (entry_block_off + new_journal_in_pos + entry_size > new_journal_len)
+        {
+            fprintf(stderr, "Error: entries don't fit to the new journal\n");
+            free(new_journal_buf);
+            return 1;
+        }
+        journal_entry *ne = (journal_entry*)(new_journal_buf + entry_block_off + new_journal_in_pos);
         if (type == JE_SMALL_WRITE || type == JE_SMALL_WRITE_INSTANT)
         {
-            if (new_journal_data - new_journal_buf + len > new_journal_len)
+            if (data_off > new_journal_len || len > new_journal_len - data_off)
             {
                 fprintf(stderr, "Error: entries don't fit to the new journal\n");
                 free(new_journal_buf);
@@ -521,7 +535,7 @@ int disk_tool_t::write_json_journal(json11::Json entries)
             *((journal_entry_small_write*)ne) = (journal_entry_small_write){
                 .magic = JOURNAL_MAGIC,
                 .type = type,
-                .size = entry_size,
+                .size = (uint32_t)entry_size,
                 .crc32_prev = new_crc32_prev,
                 .oid = {
                     .inode = sscanf_json(NULL, rec["inode"]),
@@ -530,11 +544,11 @@ int disk_tool_t::write_json_journal(json11::Json entries)
                 .version = rec["ver"].uint64_value(),
                 .offset = offset,
                 .len = len,
-                .data_offset = (uint64_t)(new_journal_data-new_journal_buf),
+                .data_offset = data_off,
                 .crc32_data = !dsk.data_csum_type ? 0 : (uint32_t)sscanf_json("%x", rec["data_crc32"]),
             };
             fromhexstr(rec["bitmap"].string_value(), dsk.clean_entry_bitmap_size, ((uint8_t*)ne) + sizeof(journal_entry_small_write));
-            fromhexstr(rec["data"].string_value(), ne->small_write.len, new_journal_data);
+            fromhexstr(rec["data"].string_value(), ne->small_write.len, new_journal_buf + data_off);
             if (ne->small_write.len > 0 && !rec["data"].is_string())
             {
                 fprintf(stderr, "Error: entry data is missing, please generate the dump with --json --format data\n");
@@ -544,7 +558,7 @@ int disk_tool_t::write_json_journal(json11::Json entries)
             if (ne->small_write.len > 0)
             {
                 if (!dsk.data_csum_type)
-                    ne->small_write.crc32_data = crc32c(0, new_journal_data, ne->small_write.len);
+                    ne->small_write.crc32_data = crc32c(0, new_journal_buf + data_off, ne->small_write.len);
                 else if (dsk.data_csum_type == BLOCKSTORE_CSUM_CRC32C)
                 {
                     uint32_t *block_csums = (uint32_t*)(((uint8_t*)ne) + sizeof(journal_entry_small_write) + dsk.clean_entry_bitmap_size);
@@ -554,18 +568,18 @@ int disk_tool_t::write_json_journal(json11::Json entries)
                         uint32_t block_end = (ne->small_write.offset/dsk.csum_block_size + (i+1)) * dsk.csum_block_size;
                         block_begin = block_begin < ne->small_write.offset ? ne->small_write.offset : block_begin;
                         block_end = block_end > ne->small_write.offset+ne->small_write.len ? ne->small_write.offset+ne->small_write.len : block_end;
-                        block_csums[i] = crc32c(0, new_journal_data+block_begin-ne->small_write.offset, block_end-block_begin);
+                        block_csums[i] = crc32c(0, new_journal_buf + data_off + block_begin - ne->small_write.offset, block_end - block_begin);
                     }
                 }
             }
-            new_journal_data += ne->small_write.len;
+            data_off += ne->small_write.len;
         }
         else if (type == JE_BIG_WRITE || type == JE_BIG_WRITE_INSTANT)
         {
             *((journal_entry_big_write*)ne) = (journal_entry_big_write){
                 .magic = JOURNAL_MAGIC,
                 .type = type,
-                .size = entry_size,
+                .size = (uint32_t)entry_size,
                 .crc32_prev = new_crc32_prev,
                 .oid = {
                     .inode = sscanf_json(NULL, rec["inode"]),
@@ -585,7 +599,7 @@ int disk_tool_t::write_json_journal(json11::Json entries)
             *((journal_entry_del*)ne) = (journal_entry_del){
                 .magic = JOURNAL_MAGIC,
                 .type = type,
-                .size = entry_size,
+                .size = (uint32_t)entry_size,
                 .crc32_prev = new_crc32_prev,
                 .oid = {
                     .inode = sscanf_json(NULL, rec["inode"]),
@@ -597,6 +611,8 @@ int disk_tool_t::write_json_journal(json11::Json entries)
         ne->crc32 = je_crc32(ne);
         new_crc32_prev = ne->crc32;
         new_journal_in_pos += ne->size;
+        new_journal_ptr = new_journal_buf + entry_block_off;
+        new_journal_data = new_journal_buf + data_off;
     }
     int r = resize_write_new_journal();
     free(new_journal_buf);

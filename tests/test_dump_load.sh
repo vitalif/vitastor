@@ -37,4 +37,12 @@ else
 fi
 diff ./testdata/meta.json ./testdata/meta2.json
 
+# write-journal must reject journal areas too small for the header and an entry block
+truncate -s 8192 ./testdata/bin/short_journal.bin
+if echo '[{"type":"big_write","inode":"0x1","stripe":"0x0","ver":1,"offset":0,"len":131072,"loc":"0x0"}]' | \
+    build/src/disk_tool/vitastor-disk write-journal --io cached ./testdata/bin/short_journal.bin 4096 0 0 4100; then
+    format_error "write-journal accepted a journal smaller than two blocks"
+fi
+format_green "write-journal short journal rejected ok"
+
 format_green OK
