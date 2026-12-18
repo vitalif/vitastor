@@ -79,6 +79,7 @@ public:
     cluster_client_t *cli = NULL;
     ring_consumer_t consumer;
     bool finished = false;
+    bool runtime_expired = false;
     uint64_t total_prob = 0;
     uint64_t ops_sent = 0, ops_done = 0;
     int stat_timer_id = -1;
@@ -201,7 +202,7 @@ json11::Json::object kv_test_t::parse_args(int narg, const char *args[])
 void kv_test_t::parse_config(json11::Json cfg)
 {
     inode_id = INODE_WITH_POOL(cfg["pool_id"].uint64_value(), cfg["inode_id"].uint64_value());
-    if (cfg["op_count"].uint64_value() > 0)
+    if (!cfg["op_count"].is_null())
         op_count = cfg["op_count"].uint64_value();
     key_prefix = cfg["key_prefix"].string_value();
     key_suffix = cfg["key_suffix"].string_value();
@@ -223,11 +224,11 @@ void kv_test_t::parse_config(json11::Json cfg)
         list_prob = cfg["list_prob"].uint64_value();
     if (!cfg["min_key_len"].is_null())
         min_key_len = cfg["min_key_len"].uint64_value();
-    if (cfg["max_key_len"].uint64_value() > 0)
+    if (!cfg["max_key_len"].is_null())
         max_key_len = cfg["max_key_len"].uint64_value();
     if (!cfg["min_value_len"].is_null())
         min_value_len = cfg["min_value_len"].uint64_value();
-    if (cfg["max_value_len"].uint64_value() > 0)
+    if (!cfg["max_value_len"].is_null())
         max_value_len = cfg["max_value_len"].uint64_value();
     if (!cfg["min_list_count"].is_null())
         min_list_count = cfg["min_list_count"].uint64_value();
@@ -301,7 +302,7 @@ void kv_test_t::run(json11::Json cfg)
     if (print_stats_interval)
         stat_timer_id = epmgr->tfd->set_timer(print_stats_interval*1000, true, [this](int) { print_stats(prev_stat, prev_stat_time); });
     if (runtime_sec)
-        run_timer_id = epmgr->tfd->set_timer(runtime_sec*1000, false, [this](int) { run_timer_id = -1; op_count = 0; });
+        run_timer_id = epmgr->tfd->set_timer(runtime_sec*1000, false, [this](int) { run_timer_id = -1; runtime_expired = true; ringloop->wakeup(); });
     clock_gettime(CLOCK_REALTIME, &start_stat_time);
     prev_stat_time = start_stat_time;
     while (!finished || in_progress > 0)
@@ -348,11 +349,11 @@ void kv_test_t::loop()
     {
         return;
     }
-    if (ops_done >= op_count)
+    if (runtime_expired || (op_count && ops_done >= op_count))
     {
         finished = true;
     }
-    while (!finished && ops_sent < op_count && in_progress < parallelism)
+    while (!finished && !runtime_expired && (!op_count || ops_sent < op_count) && in_progress < parallelism)
     {
         uint64_t dice = (lrand48() % total_prob);
         if (dice < reopen_prob)
