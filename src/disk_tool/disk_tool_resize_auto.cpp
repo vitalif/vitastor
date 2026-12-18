@@ -9,11 +9,11 @@ int disk_tool_t::resize_data(std::string device)
 {
     parse_meta_reserve();
     if (options.find("move_journal") == options.end() &&
-        options.find("move_data") == options.end() &&
+        options.find("move_meta") == options.end() &&
         options.find("journal_size") == options.end() &&
         options.find("data_size") == options.end())
     {
-        fprintf(stderr, "None of --move-journal, --move-data, --journal-size, --data-size options are specified - nothing to do!\n");
+        fprintf(stderr, "None of --move-journal, --move-meta, --journal-size, --data-size options are specified - nothing to do!\n");
         return 1;
     }
     if (stoull_full(device))
