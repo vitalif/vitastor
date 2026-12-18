@@ -120,12 +120,15 @@ class Mon
                 }
                 res.end();
             });
-            this.http_connections = new Set();
-            this.http.on('connection', conn =>
+            if (this.http)
             {
-                this.http_connections.add(conn);
-                conn.once('close', () => this.http_connections.delete(conn));
-            });
+                this.http_connections = new Set();
+                this.http.on('connection', conn =>
+                {
+                    this.http_connections.add(conn);
+                    conn.once('close', () => this.http_connections.delete(conn));
+                });
+            }
         }
         await this.load_config();
         await this.get_lease();

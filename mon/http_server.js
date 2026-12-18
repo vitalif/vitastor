@@ -30,17 +30,27 @@ async function create_http_server(cfg, handler)
     }
     try
     {
-        let err;
-        server.once('error', e => err = e);
-        server.listen(cfg.mon_http_port || 8060, cfg.mon_http_ip || undefined);
-        if (err)
-            throw err;
+        await new Promise((resolve, reject) =>
+        {
+            const on_error = (e) =>
+            {
+                server.removeListener('listening', on_listening);
+                reject(e);
+            };
+            const on_listening = () =>
+            {
+                resolve();
+            };
+            server.once('error', on_error);
+            server.once('listening', on_listening);
+            server.listen(cfg.mon_http_port || 8060, cfg.mon_http_ip || undefined);
+        });
     }
     catch (e)
     {
         console.error(
             'HTTP server disabled because listen at address: '+
-            (cfg.mon_http_ip || '')+':'+(cfg.mon_http_port || 9090)+' failed with error: '+e
+            (cfg.mon_http_ip || '')+':'+(cfg.mon_http_port || 8060)+' failed with error: '+e
         );
         return null;
     }
