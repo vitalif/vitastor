@@ -114,6 +114,12 @@ struct cli_raw_ls_t
         }
         if (offset_set)
         {
+            if (!pg_stripe_size || !pg_count)
+            {
+                result = (cli_result_t){ .err = EINVAL, .text = "pg_count and pg_stripe_size are required to calculate pg_num from offset" };
+                state = 100;
+                return;
+            }
             min_offset = (min_offset / pg_stripe_size) * pg_stripe_size;
             max_offset = ((max_offset / pg_stripe_size) * pg_stripe_size) | STRIPE_MASK;
             pg_num = (min_offset/pg_stripe_size) % pg_count + 1; // like map_to_pg()
