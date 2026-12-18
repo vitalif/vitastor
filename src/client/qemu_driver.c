@@ -207,7 +207,7 @@ static void vitastor_parse_filename(const char *filename, QDict *options, Error 
         if (!p)
         {
             error_setg(errp, "conf option %s has no value", name);
-            break;
+            goto out;
         }
         for (i = 0; i < strlen(name); i++)
             if (name[i] == '_')
