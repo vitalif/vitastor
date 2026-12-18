@@ -502,11 +502,13 @@ int main(int argc, char *argv[])
             fprintf(stderr, "OSD number(s) or device path(s) are required\n");
             return 1;
         }
+        int retval = 0;
         for (int i = 1; i < cmd.size(); i++)
         {
-            self.trim_data(cmd[i]);
+            if (self.trim_data(cmd[i]) != 0)
+                retval = 1;
         }
-        return 0;
+        return retval;
     }
     else if (!strcmp(cmd[0], "udev"))
     {
