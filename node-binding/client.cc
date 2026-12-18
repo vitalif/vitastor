@@ -65,13 +65,20 @@ static bool check_callback(const v8::Local<v8::Value> & val)
 NodeVitastor::NodeVitastor(): Nan::ObjectWrap()
 {
     TRACE("NodeVitastor: constructor");
-    poll_watcher.data = this;
 }
 
 NodeVitastor::~NodeVitastor()
 {
     TRACE("NodeVitastor: destructor");
-    uv_poll_stop(&poll_watcher);
+    if (poll_watcher)
+    {
+        uv_poll_stop(poll_watcher);
+        uv_close((uv_handle_t*)poll_watcher, [](uv_handle_t *handle)
+        {
+            delete (uv_poll_t*)handle;
+        });
+        poll_watcher = NULL;
+    }
     vitastor_c_destroy(c);
     c = NULL;
 }
@@ -104,6 +111,7 @@ NAN_METHOD(NodeVitastor::Create)
     delete[] c_cfg;
     if (!cli->c)
     {
+        delete cli;
         Nan::ThrowError("failed to initialize io_uring (old kernel or insufficient ulimit -l?)");
         return;
     }
@@ -112,16 +120,35 @@ NAN_METHOD(NodeVitastor::Create)
     if (res >= 0)
     {
         cli->eventfd = res;
-        res = uv_poll_init(uv_default_loop(), &cli->poll_watcher, cli->eventfd);
+        cli->poll_watcher = new uv_poll_t();
+        cli->poll_watcher->data = cli;
+        res = uv_poll_init(uv_default_loop(), cli->poll_watcher, cli->eventfd);
         if (res >= 0)
-            res = uv_poll_start(&cli->poll_watcher, UV_READABLE, on_io_readable);
-        on_io_readable(&cli->poll_watcher, 0, UV_READABLE);
+        {
+            res = uv_poll_start(cli->poll_watcher, UV_READABLE, on_io_readable);
+            if (res < 0)
+            {
+                uv_close((uv_handle_t*)cli->poll_watcher, [](uv_handle_t *handle)
+                {
+                    delete (uv_poll_t*)handle;
+                });
+                cli->poll_watcher = NULL;
+            }
+        }
+        else
+        {
+            delete cli->poll_watcher;
+            cli->poll_watcher = NULL;
+        }
+        if (res >= 0)
+            on_io_readable(cli->poll_watcher, 0, UV_READABLE);
     }
     if (res < 0)
     {
-        ERRORF("NodeVitastor: failed to create and register io_uring eventfd in libuv: %s", strerror(-cli->eventfd));
+        ERRORF("NodeVitastor: failed to create and register io_uring eventfd in libuv: %s", strerror(-res));
         vitastor_c_destroy(cli->c);
         cli->c = NULL;
+        delete cli;
         Nan::ThrowError("failed to create and register io_uring eventfd");
         return;
     }

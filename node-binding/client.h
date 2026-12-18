@@ -41,7 +41,7 @@ public:
 private:
     vitastor_c *c = NULL;
     int eventfd = -1;
-    uv_poll_t poll_watcher;
+    uv_poll_t *poll_watcher = NULL;
 
     NodeVitastor();
 
