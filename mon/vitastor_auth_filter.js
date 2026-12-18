@@ -150,6 +150,14 @@ class VitastorAuthFilter
         return cur;
     }
 
+    _can_create_in_pool(pool_id, userInfo)
+    {
+        const pool_cfg = this._get([ ...this.prefix_parts, 'config', 'pools' ], true);
+        return !!(pool_cfg && typeof pool_cfg == 'object' && pool_cfg[pool_id] &&
+            pool_cfg[pool_id].creator_group && userInfo.groups &&
+            userInfo.groups[pool_cfg[pool_id].creator_group]);
+    }
+
     // userInfo: { name: string, perms: static_perms[type], groups: { [string]: true } }
     _check_compare(check, userInfo, checked)
     {
@@ -159,6 +167,36 @@ class VitastorAuthFilter
             return false;
         }
         key = key.substr(this.prefix.length);
+        if (userInfo.type == 'client' && key.substr(0, 13) == '/index/maxid/')
+        {
+            // Explicit maxid handling for clients: the static prefix is read-only,
+            // while compare+put must check creator_group and the CAS baseline
+            const pool_id = key.substr(13);
+            if (!this._can_create_in_pool(pool_id, userInfo))
+            {
+                return false;
+            }
+            const mark = 'I'+parseInt(pool_id)+'_';
+            if (check.target == 'VERSION' && check.version == 0)
+            {
+                checked[mark+'0'] = true;
+                return true;
+            }
+            if (check.target != 'MOD')
+            {
+                return false;
+            }
+            const data = this._get(check.key);
+            const cur_rev = data && data.mod_revision || 0;
+            const cur_value = data && data.value != null ? ''+data.value : '0';
+            if (cur_rev != check.mod_revision)
+            {
+                // Break check to trigger CAS failure
+                check.mod_revision = '18446744073709551615'; // UINT64_MAX
+            }
+            checked[mark+cur_value] = true;
+            return true;
+        }
         if (key in userInfo.perms.keys)
         {
             return true;
@@ -178,6 +216,10 @@ class VitastorAuthFilter
                 // Allowed to check that a key does not exist
                 if (check.target == 'VERSION' && check.version == 0)
                 {
+                    if (!this._can_create_in_pool(key.substr(14).split('/')[0], userInfo))
+                    {
+                        return false;
+                    }
                     checked['C'+key] = true;
                     return true;
                 }
@@ -228,33 +270,6 @@ class VitastorAuthFilter
                             return true;
                         }
                     }
-                }
-                return false;
-            }
-            if (key.substr(0, 13) == '/index/maxid/')
-            {
-                const pool_id = key.substr(13);
-                const pool_cfg = this._get([ ...this.prefix_parts, 'config', 'pools' ], true);
-                if (!pool_cfg || !pool_cfg[pool_id] || !pool_cfg[pool_id].creator_group || !userInfo.groups[pool_cfg[pool_id].creator_group])
-                {
-                    return false;
-                }
-                if (check.target == 'VERSION' && check.version == 0)
-                {
-                    checked['I'+parseInt(key.substr(13))+'_0'] = true;
-                    return true;
-                }
-                else if (check.target == 'MOD')
-                {
-                    const data = this._get(check.key);
-                    if (!data || data.mod_revision != check.mod_revision)
-                    {
-                        // Break check to trigger CAS failure
-                        check.mod_revision = '18446744073709551615'; // UINT64_MAX
-                        return true;
-                    }
-                    checked['I'+parseInt(key.substr(13))+'_'+data.value] = true;
-                    return true;
                 }
                 return false;
             }
