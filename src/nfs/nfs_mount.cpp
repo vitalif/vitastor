@@ -43,6 +43,7 @@ int nfs3_commit_proc(void *opaque, rpc_op_t *rop)
         COMMIT3res *reply = (COMMIT3res*)rop->reply;
         *reply = (COMMIT3res){ .status = vitastor_nfs_map_err(op->retval) };
         *(uint64_t*)reply->resok.verf = self->parent->server_id;
+        delete op;
         rpc_queue_reply(rop);
     };
     self->parent->cli->execute(op);

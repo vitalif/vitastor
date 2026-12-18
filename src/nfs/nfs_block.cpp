@@ -418,6 +418,7 @@ static int block_nfs3_write_proc(void *opaque, rpc_op_t *rop)
                 WRITE3res *reply = (WRITE3res*)rop->reply;
                 *reply = (WRITE3res){ .status = vitastor_nfs_map_err(-op->retval) };
                 rpc_queue_reply(rop);
+                delete op;
                 return;
             }
             void *buf = op->iov.buf[0].iov_base;
@@ -541,6 +542,7 @@ static void nfs_do_write(nfs_client_t *self, std::multimap<extend_size_t, extend
     {
         auto inode = op->inode;
         int write_res = op->retval < 0 ? op->retval : (op->retval != op->len ? -ERANGE : 0);
+        delete op;
         if (ewr_it == self->parent->blockfs->extend_writes.end())
         {
             complete_extend_write(self, rop, inode, write_res);
