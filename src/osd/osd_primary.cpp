@@ -531,6 +531,12 @@ pg_osd_set_state_t *osd_t::mark_object(pg_t & pg, object_id oid, pg_osd_set_stat
     {
         for (int i = 0; i < pg.cur_set.size(); i++)
         {
+            if (!pg.cur_set[i])
+            {
+                // A hole in cur_set is an absent OSD, not a copy: counting it as one
+                // would mask degradation and leave a corrupted object in no state map
+                continue;
+            }
             new_set.push_back((pg_obj_loc_t){
                 .role = (pg.scheme == POOL_SCHEME_REPLICATED ? 0 : (uint64_t)i),
                 .osd_num = pg.cur_set[i],

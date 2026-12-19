@@ -6117,6 +6117,78 @@ void test_chained_read_through_incomplete_parent()
     printf("test_chained_read_through_incomplete_parent passed\n");
 }
 
+// A clean object on the only remaining copy of a degraded replicated PG: when a chained
+// read gets a persistent -EIO, the zero OSD hole in cur_set must not be counted as a healthy
+// copy. Otherwise the object becomes OBJ_CORRUPTED alone, is not registered in any state map,
+// and the read retries forever while state_dict object_count grows.
+void test_chained_read_degraded_corrupted_sole_copy()
+{
+    printf("test_chained_read_degraded_corrupted_sole_copy\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.st_cli->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "child" },
+        { "parent_id", 3 },
+    }, 1);
+    f.st_cli->set("/vitastor/config/inode/1/3", json11::Json::object {
+        { "name", "parent" },
+    }, 1);
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+
+    inode_t child_inode = INODE_WITH_POOL(1, 2);
+    inode_t parent_inode = INODE_WITH_POOL(1, 3);
+    object_id parent_oid = { .inode = parent_inode, .stripe = 0 };
+    // Peer OSD 2 is absent: the clean parent exists on the sole remaining copy
+    f.reply_local_list({ { parent_oid, 1 } }, 1);
+    f.pump();
+    pg_t & pg = f.pg(1, 1);
+    assert(pg.state == (PG_ACTIVE | PG_DEGRADED | PG_LEFT_ON_DEAD));
+    assert(pg.cur_set.size() == 2 && pg.cur_set[0] == 1 && pg.cur_set[1] == 0);
+    assert(f.get_object_state(pg, parent_oid) == NULL);
+    f.bs->bitmaps[parent_oid] = std::vector<uint8_t>(4, 0xff);
+
+    const int NOT_DONE = 1;
+    int read_retval = NOT_DONE;
+    auto *read = new osd_op_t();
+    read->op_type = OSD_OP_IN;
+    read->client_id = 0;
+    read->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    read->req.rw.header.id = 2;
+    read->req.rw.header.opcode = OSD_OP_READ;
+    read->req.rw.inode = child_inode;
+    read->req.rw.offset = 0;
+    read->req.rw.len = 4096;
+    read->req.rw.meta_revision = 1;
+    read->callback = [&](osd_op_t *op) { read_retval = op->reply.hdr.retval; };
+    f.exec(read);
+
+    auto *parent_read = f.bs->take(BS_OP_READ);
+    assert(parent_read->oid == parent_oid && parent_read->len == 4096);
+    parent_read->retval = -EIO;
+    parent_read->callback(parent_read);
+    f.pump();
+
+    assert(read_retval == -EIO);
+    assert(f.bs->queued.empty());
+    pg_osd_set_state_t *st = f.get_object_state(pg, parent_oid);
+    assert(st && st->state == (OBJ_INCOMPLETE | OBJ_CORRUPTED));
+    assert(pg.incomplete_objects.count(parent_oid) == 1);
+    assert(pg.state_dict.size() == 1 && pg.state_dict.begin()->second.object_count == 1);
+    assert(pg.state_dict.begin()->second.ref_count == 0);
+
+    delete read;
+    printf("test_chained_read_degraded_corrupted_sole_copy passed\n");
+}
+
 // A new primary must know every inode change made before it took the PG: etcd watches are not ordered with each other
 void test_peering_waits_for_config_watch()
 {
@@ -6385,6 +6457,7 @@ int main(int narg, char *args[])
     test_chained_read_chain_info_relative_offset();
     test_chained_read_eio_after_recovery_finishes();
     test_chained_read_through_incomplete_parent();
+    test_chained_read_degraded_corrupted_sole_copy();
     test_primary_list_inverted_range();
     test_peering_partial_unstable_ec_rolls_back();
     test_peering_flush_primary_lost({ 2, 1, 2 }, 2);
