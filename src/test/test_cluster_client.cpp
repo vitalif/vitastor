@@ -1356,6 +1356,95 @@ void test_list_pool_without_pgs()
     printf("[ok] test_list_pool_without_pgs\n");
 }
 
+// In fallback mode, the current primary can be missing from target_set/history
+// (for example after /pg/config is updated while /pg/state still names the old
+// primary). The listing still has to contact it instead of sending no SEC_LIST
+// and staying in LIST_PG_SENT forever.
+void test_list_fallback_empty_peers()
+{
+    timerfd_manager_t *tfd = new timerfd_manager_t(nullptr);
+    tfd->set_fd_handler = [](int, bool, std::function<void(int, int)>) {};
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, json11::Json::object {
+        { "client_retry_interval", 10 },
+    }, std::unique_ptr<etcd_state_client_t>(mock));
+    mock->set("/vitastor/config/pools", json11::Json::object {
+        { "1", json11::Json::object {
+            { "name", "hddpool" },
+            { "scheme", "replicated" },
+            { "pg_size", 2 },
+            { "pg_minsize", 1 },
+            { "pg_count", 1 },
+            { "failure_domain", "osd" },
+            { "immediate_commit", "all" },
+        } }
+    });
+    mock->set("/vitastor/pg/config", json11::Json::object {
+        { "items", json11::Json::object {
+            { "1", json11::Json::object {
+                { "1", json11::Json::object {
+                    { "osd_set", json11::Json::array { 2, 3 } },
+                    { "primary", 1 },
+                } }
+            } }
+        } }
+    });
+    mock->set("/vitastor/pg/state/1/1", json11::Json::object {
+        { "primary", 1 },
+        { "state", json11::Json::array { "active", "degraded" } },
+    });
+    mock->resume();
+    pretend_connected(cli, 1);
+
+    int calls = 0, status = -1, pgs_left = -1;
+    cli->list_inode(INODE_WITH_POOL(1, 1), 0, 0, 1, [&](int st, int left, pg_num_t, std::set<object_id>&&)
+    {
+        calls++;
+        status = st;
+        pgs_left = left;
+    });
+    osd_op_t *list_op = NULL;
+    for (auto & op_p: cli->msgr->osd_peers.at(1)->sent_ops)
+        if (op_p.second->req.hdr.opcode == OSD_OP_SEC_LIST)
+            list_op = op_p.second;
+    assert(list_op);
+    cli->msgr->clients[list_op->client_id]->sent_ops.erase(list_op->req.hdr.id);
+    list_op->reply.hdr.magic = SECONDARY_OSD_REPLY_MAGIC;
+    list_op->reply.hdr.id = list_op->req.hdr.id;
+    list_op->reply.hdr.opcode = OSD_OP_SEC_LIST;
+    list_op->reply.hdr.retval = 0;
+    list_op->reply.sec_list.flags = 0;
+    list_op->reply.sec_list.stable_count = 0;
+    std::function<void(osd_op_t*)>(list_op->callback)(list_op);
+
+    // Old primary didn't set OSD_LIST_PRIMARY: the retry must still list the
+    // primary even though it is absent from target_set and other peers are down.
+    timespec start;
+    clock_gettime(CLOCK_REALTIME, &start);
+    sleep_until(start, 30);
+    tfd->tick((timespec){ .tv_sec = 0, .tv_nsec = 10000000 });
+    list_op = NULL;
+    for (auto & op_p: cli->msgr->osd_peers.at(1)->sent_ops)
+        if (op_p.second->req.hdr.opcode == OSD_OP_SEC_LIST)
+            list_op = op_p.second;
+    assert(list_op && list_op->req.sec_list.list_pg == 1);
+    cli->msgr->clients[list_op->client_id]->sent_ops.erase(list_op->req.hdr.id);
+    list_op->reply.hdr.magic = SECONDARY_OSD_REPLY_MAGIC;
+    list_op->reply.hdr.id = list_op->req.hdr.id;
+    list_op->reply.hdr.opcode = OSD_OP_SEC_LIST;
+    list_op->reply.hdr.retval = 0;
+    list_op->reply.sec_list.flags = 0;
+    list_op->reply.sec_list.stable_count = 0;
+    std::function<void(osd_op_t*)>(list_op->callback)(list_op);
+    assert(calls == 1 && status == 0 && pgs_left == 0);
+
+    delete cli;
+    delete tfd;
+    printf("[ok] test_list_fallback_empty_peers\n");
+}
+
 // Data loss reproduction: dirty buffer re-flush after PG primary change.
 //
 // A write buffer is acknowledged by OSD 2 while OSD 2 is the PG primary.
@@ -1705,5 +1794,6 @@ int main(int narg, char *args[])
     test_list_wait_active_timeout();
     test_list_pool_without_pgs();
     test_on_ready_after_offline_ops();
+    test_list_fallback_empty_peers();
     return 0;
 }

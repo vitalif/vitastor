@@ -283,6 +283,9 @@ int cluster_client_t::start_pg_listing(inode_list_pg_t *pg)
         for (auto & hist_item: pg_it->second.target_history)
             for (auto pg_osd: hist_item)
                 all_peers.insert(pg_osd);
+        // The current primary may be missing from target_set/history if /pg/config
+        // was updated while /pg/state still reports the old primary
+        all_peers.insert(pg_it->second.cur_primary);
         // Remove zero OSD number
         all_peers.erase(0);
         // Remove unconnectable peers except cur_primary
