@@ -186,11 +186,15 @@ void etcd_mock_t::etcd_call(const std::string & api, json11::Json payload, std::
                 auto key = base64_decode(req["key"].string_value());
                 auto range_end = base64_decode(req["range_end"].string_value());
                 uint64_t n_del = 0;
-                for (auto it = data.lower_bound(key); it != data.end() && (range_end == "" || it->first < range_end); )
+                auto begin_it = range_end.empty() ? data.find(key) : data.lower_bound(key);
+                auto end_it = range_end.empty()
+                    ? (begin_it == data.end() ? begin_it : std::next(begin_it))
+                    : data.lower_bound(range_end);
+                for (auto it = begin_it; it != end_it; )
                 {
-                    auto & key = it->first;
-                    printf("\\- del: %s\n", key.c_str());
-                    changes[key] = { .key = key, .mod_revision = mod_revision };
+                    auto del_key = it->first;
+                    printf("\\- del: %s\n", del_key.c_str());
+                    changes[del_key] = { .key = del_key, .mod_revision = mod_revision };
                     n_del++;
                     data.erase(it++);
                 }

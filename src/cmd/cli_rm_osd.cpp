@@ -325,6 +325,9 @@ struct rm_osd_t
                 return;
             }
             retry_wait = etcd_tx_retry_ms;
+            // Rebuild the history updates from the unchanged cache and wait
+            // retry_wait before retrying the transaction
+            state = 1;
         }
         std::string ids = "";
         for (auto osd_id: osd_ids)
@@ -382,25 +385,29 @@ struct rm_osd_t
         history_checks.clear();
         for (auto & pp: parent->cli->st_cli->pool_config)
         {
-            bool update_pg_history = false;
             auto & pool_cfg = pp.second;
             for (auto & pgp: pool_cfg.pg_config)
             {
+                bool update_pg_history = false;
                 auto pg_num = pgp.first;
                 auto & pg_cfg = pgp.second;
-                for (int i = 0; i < pg_cfg.all_peers.size(); i++)
+                // Build new history in locals so retries don't see an already
+                // mutated shared pool_config cache
+                auto all_peers = pg_cfg.all_peers;
+                auto target_history = pg_cfg.target_history;
+                for (int i = 0; i < all_peers.size(); i++)
                 {
-                    if (to_remove.find(pg_cfg.all_peers[i]) != to_remove.end())
+                    if (to_remove.find(all_peers[i]) != to_remove.end())
                     {
                         update_pg_history = true;
-                        pg_cfg.all_peers.erase(pg_cfg.all_peers.begin()+i, pg_cfg.all_peers.begin()+i+1);
+                        all_peers.erase(all_peers.begin()+i, all_peers.begin()+i+1);
                         i--;
                     }
                 }
-                for (int i = 0; i < pg_cfg.target_history.size(); i++)
+                for (int i = 0; i < target_history.size(); i++)
                 {
                     int hist_size = 0, hist_rm = 0;
-                    for (auto & old_osd: pg_cfg.target_history[i])
+                    for (auto & old_osd: target_history[i])
                     {
                         if (old_osd != 0)
                         {
@@ -416,7 +423,7 @@ struct rm_osd_t
                     {
                         if (hist_size-hist_rm == 0)
                         {
-                            pg_cfg.target_history.erase(pg_cfg.target_history.begin()+i, pg_cfg.target_history.begin()+i+1);
+                            target_history.erase(target_history.begin()+i, target_history.begin()+i+1);
                             i--;
                         }
                         update_pg_history = true;
@@ -430,8 +437,8 @@ struct rm_osd_t
                     );
                     auto hist = json11::Json::object {
                         { "epoch", pg_cfg.epoch },
-                        { "all_peers", pg_cfg.all_peers },
-                        { "osd_sets", pg_cfg.target_history },
+                        { "all_peers", all_peers },
+                        { "osd_sets", target_history },
                     };
                     if (pg_cfg.next_scrub)
                         hist["next_scrub"] = pg_cfg.next_scrub;
