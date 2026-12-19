@@ -980,6 +980,7 @@ static const char **cli_only_end = cli_only_params + (sizeof(cli_only_params)/si
 static const char* local_only_params[] = {
     // The list has to be sorted
     "config_path",
+    "min_zerocopy_send_size",
     "rdma_device",
     "rdma_gid_index",
     "rdma_max_msg",
@@ -991,7 +992,6 @@ static const char* local_only_params[] = {
     "tcp_header_buffer_size",
     "use_rdma",
     "use_sync_send_recv",
-    "min_zerocopy_send_size",
 };
 
 static const char **local_only_end = local_only_params + (sizeof(local_only_params)/sizeof(local_only_params[0]));

@@ -106,6 +106,29 @@ int main(int narg, char *args[])
     check_case("wrong protocol_version rejected", valid_config(2, OSD_PROTOCOL_VERSION+1), true, 0, false);
     check_case("hook rejection disconnects peer", valid_config(2, OSD_PROTOCOL_VERSION), false, 1, false);
     check_case("valid config accepted", valid_config(2, OSD_PROTOCOL_VERSION), true, 1, true);
+    // Local-only options must not be overridden by etcd global or OSD configs,
+    // even though find_str_array() uses a binary search over a sorted array
+    auto file_cfg = json11::Json::object {
+        { "min_zerocopy_send_size", -1 },
+        { "log_level", 1 },
+    };
+    auto global_cfg = json11::Json::object {
+        { "min_zerocopy_send_size", 32768 },
+        { "log_level", 2 },
+    };
+    auto osd_cfg = json11::Json::object {
+        { "min_zerocopy_send_size", 65536 },
+        { "log_level", 3 },
+    };
+    auto merged = osd_messenger_t::merge_configs({}, file_cfg, global_cfg, osd_cfg);
+    assert(merged["min_zerocopy_send_size"].int64_value() == -1);
+    assert(merged["log_level"].int64_value() == 3);
+    // ...but CLI config still overrides the local file value
+    auto cli_cfg = json11::Json::object {
+        { "min_zerocopy_send_size", 0 },
+    };
+    merged = osd_messenger_t::merge_configs(cli_cfg, file_cfg, global_cfg, osd_cfg);
+    assert(merged["min_zerocopy_send_size"].int64_value() == 0);
     printf("OK\n");
     return 0;
 }
