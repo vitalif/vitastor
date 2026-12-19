@@ -842,7 +842,10 @@ void nfs_client_t::handle_read(int result)
                 // Handle full message
                 int referenced = handle_rpc_message(cur_buffer.buf, data+4, wanted-4*fragments);
                 cur_buffer.refs += referenced ? 1 : 0;
-                cur_buffer.parsed_pos += 4+wanted-4*fragments;
+                // parsed_pos indexes the raw receive buffer, so advance it by the
+                // full wire size of the record (including all fragment headers),
+                // even though fragmented payloads were compacted in place above
+                cur_buffer.parsed_pos += wanted;
                 data += wanted;
                 left -= wanted;
             }
