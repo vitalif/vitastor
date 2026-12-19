@@ -3,6 +3,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <errno.h>
 #include <string.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -110,13 +111,14 @@ std::string str_replace(const std::string & in, const std::string & needle, cons
 
 uint64_t stoull_full(const std::string & str, int base)
 {
-    if (isspace(str[0]))
+    if (!str.length() || isspace(str[0]) || str[0] == '-')
     {
         return 0;
     }
     char *end = NULL;
+    errno = 0;
     uint64_t r = strtoull(str.c_str(), &end, base);
-    if (end != str.c_str()+str.length())
+    if (errno == ERANGE || end != str.c_str()+str.length())
     {
         return 0;
     }
@@ -145,9 +147,17 @@ uint64_t parse_size(std::string size_str, bool *ok)
             mul = (uint64_t)1<<40;
         size_str = size_str.substr(0, size_str.length()-1);
     }
-    uint64_t size = stoull_full(size_str, 0) * mul;
+    if (!size_str.length())
+    {
+        if (ok)
+            *ok = false;
+        return 0;
+    }
+    uint64_t num = stoull_full(size_str, 0);
+    bool overflow = mul != 1 && num > UINT64_MAX / mul;
+    uint64_t size = overflow ? 0 : num * mul;
     if (ok)
-        *ok = !(size == 0 && size_str != "0" && (size_str != "" || mul != 1));
+        *ok = !overflow && !(size == 0 && size_str != "0" && (size_str != "" || mul != 1));
     return size;
 }
 
@@ -296,9 +306,17 @@ uint64_t parse_time(std::string time_str, bool *ok)
             mul = 86400*365;
         time_str = time_str.substr(0, time_str.length()-1);
     }
-    uint64_t ts = stoull_full(time_str, 0) * mul;
+    if (!time_str.length())
+    {
+        if (ok)
+            *ok = false;
+        return 0;
+    }
+    uint64_t num = stoull_full(time_str, 0);
+    bool overflow = mul != 1 && num > UINT64_MAX / mul;
+    uint64_t ts = overflow ? 0 : num * mul;
     if (ok)
-        *ok = !(ts == 0 && time_str != "0" && (time_str != "" || mul != 1));
+        *ok = !overflow && !(ts == 0 && time_str != "0" && (time_str != "" || mul != 1));
     return ts;
 }
 
