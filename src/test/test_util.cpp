@@ -35,7 +35,7 @@ static void check_time(const char *str, bool expect_ok, uint64_t expect_val)
     }
 }
 
-int main()
+void test_str_util()
 {
     // Valid sizes
     check_size("0", true, 0);
@@ -86,5 +86,10 @@ int main()
     check_time("", false, 0);
 
     printf("test_str_util passed\n");
+}
+
+int main()
+{
+    test_str_util();
     return 0;
 }

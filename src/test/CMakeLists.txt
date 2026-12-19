@@ -145,11 +145,11 @@ add_test(NAME test_peering_tombstone COMMAND test_peering_tombstone)
 add_executable(test_atomic test_atomic.cpp)
 target_link_libraries(test_atomic util)
 
-# test_str_util
-add_executable(test_str_util EXCLUDE_FROM_ALL test_str_util.cpp)
-target_link_libraries(test_str_util util)
-add_dependencies(build_tests test_str_util)
-add_test(NAME test_str_util COMMAND test_str_util)
+# test_util
+add_executable(test_util EXCLUDE_FROM_ALL test_util.cpp)
+target_link_libraries(test_util util)
+add_dependencies(build_tests test_util)
+add_test(NAME test_util COMMAND test_util)
 
 # test_msgr_kdf
 add_executable(test_msgr_kdf EXCLUDE_FROM_ALL test_msgr_kdf.cpp)
