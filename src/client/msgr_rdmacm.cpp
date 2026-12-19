@@ -251,7 +251,10 @@ msgr_rdma_context_t* osd_messenger_t::rdmacm_create_qp(rdma_cm_id *cmid)
     {
         return NULL;
     }
-    rdma_context->reserve_cqe(rdma_max_send+rdma_max_recv);
+    if (!rdma_context->reserve_cqe(rdma_max_send+rdma_max_recv))
+    {
+        return NULL;
+    }
     auto max_sge = rdma_max_sge > rdma_context->attrx.orig_attr.max_sge
         ? rdma_context->attrx.orig_attr.max_sge : rdma_max_sge;
     ibv_qp_init_attr init_attr = {

@@ -394,13 +394,13 @@ cleanup:
 
 bool msgr_rdma_context_t::reserve_cqe(int n)
 {
-    this->used_max_cqe += n;
-    if (this->used_max_cqe > this->max_cqe)
+    int new_used_max_cqe = this->used_max_cqe + n;
+    if (new_used_max_cqe > this->max_cqe)
     {
         // Resize CQ
         // Mellanox ConnectX-4 supports up to 4194303 CQEs, so it's fine to put everything into a single CQ
         int new_max_cqe = this->max_cqe;
-        while (this->used_max_cqe > new_max_cqe)
+        while (new_used_max_cqe > new_max_cqe)
         {
             new_max_cqe *= 2;
         }
@@ -411,6 +411,7 @@ bool msgr_rdma_context_t::reserve_cqe(int n)
         }
         this->max_cqe = new_max_cqe;
     }
+    this->used_max_cqe = new_used_max_cqe;
     return true;
 }
 
