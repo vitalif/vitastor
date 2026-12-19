@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <string.h>
 
 #include <vector>
 #include <unordered_map>
@@ -224,6 +225,7 @@ static enum fio_q_status sec_queue(struct thread_data *td, struct io_u *io)
 
     io->engine_data = bsd;
     op_buf_t *op_buf = new op_buf_t;
+    memset(&op_buf->buf, 0, sizeof(op_buf->buf));
     op_buf->fio_op = io;
     osd_any_op_t &op = op_buf->buf;
 
