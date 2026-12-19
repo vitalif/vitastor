@@ -2979,6 +2979,51 @@ static void test_intent_write_during_compaction(bool perfect)
     free(rd.buf);
 }
 
+// The metadata area may legitimately end with a partial block when its end is determined
+// by an offset or device size aligned to something smaller than meta_block_size. Only
+// complete metadata blocks exist in block_info, so startup must not load the trailing bytes
+static void test_nonmultiple_meta_area_restart()
+{
+    printf("\n-- test_nonmultiple_meta_area_restart\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    // journal_offset is aligned to journal_block_size=4096, but not to meta_block_size=8192
+    test.config["meta_block_size"] = "8192";
+    test.config["journal_offset"] = std::to_string(16*1024*1024 + 4096);
+    test.init();
+    assert(test.bs->dsk.meta_area_size % test.bs->dsk.meta_block_size != 0);
+
+    blockstore_op_t op;
+    op.opcode = BS_OP_WRITE;
+    op.oid = { .inode = 1, .stripe = 0 };
+    op.version = 1;
+    op.offset = 0;
+    op.len = 4096;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    memset(op.buf, 0xaa, 4096);
+    test.exec_op(&op);
+    assert(op.retval == (int)op.len);
+
+    printf("restarting with a non-multiple metadata area size\n");
+    test.destroy_bs();
+    test.init();
+
+    blockstore_op_t rd;
+    rd.opcode = BS_OP_READ;
+    rd.oid = { .inode = 1, .stripe = 0 };
+    rd.version = UINT64_MAX;
+    rd.offset = 0;
+    rd.len = 4096;
+    rd.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, 4096);
+    test.exec_op(&rd);
+    assert(rd.retval == (int)rd.len);
+    assert(memcmp(rd.buf, op.buf, 4096) == 0);
+
+    free(rd.buf);
+    free(op.buf);
+}
+
 // Stale version writes must be rejected instead of replacing newer data, on all
 // heap write entry paths: full-block big write, redirect intent and direct big intent
 static void test_stale_version_writes()
@@ -3202,6 +3247,7 @@ int main(int narg, char *args[])
     test_intent_write_during_inflight_read(0);
     test_intent_write_during_compaction(true);
     test_intent_write_during_compaction(false);
+    test_nonmultiple_meta_area_restart();
     test_stale_version_writes();
     return 0;
 }

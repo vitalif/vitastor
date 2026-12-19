@@ -317,7 +317,7 @@ int blockstore_heap_t::read_blocks(uint64_t disk_offset, uint64_t disk_size, uin
     std::function<void(uint32_t block_num, heap_entry_t* wr)> handle_write,
     std::function<void(uint32_t, uint32_t, uint8_t*)> handle_block)
 {
-    for (uint64_t buf_offset = 0; buf_offset < disk_size; buf_offset += dsk->meta_block_size)
+    for (uint64_t buf_offset = 0; buf_offset + dsk->meta_block_size <= disk_size; buf_offset += dsk->meta_block_size)
     {
         uint32_t block_num = (disk_offset + buf_offset) / dsk->meta_block_size;
         assert(block_num < block_info.size());
