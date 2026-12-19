@@ -6404,6 +6404,45 @@ void test_primary_rw_range_overflow()
     printf("test_primary_rw_range_overflow passed\n");
 }
 
+// Changing pool pg_minsize while a PG is active must update pg.pg_minsize
+// even when completeness doesn't change, otherwise later peering uses the old value
+void test_modify_pool_pg_minsize()
+{
+    printf("test_modify_pool_pg_minsize\n");
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 3, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2, 3 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.connect_peer(2);
+    f.connect_peer(3);
+    f.complete_peering_empty();
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+    assert(f.pg(1, 1).pg_minsize == 1 && f.pg(1, 1).pg_cursize == 3);
+
+    f.st_cli->set("/vitastor/config/pools", json11::Json::object {
+        { "1", json11::Json::object {
+            { "name", "pool_1" },
+            { "scheme", "replicated" },
+            { "pg_size", 3 },
+            { "pg_minsize", 2 },
+            { "pg_count", 1 },
+            { "failure_domain", "osd" },
+            { "immediate_commit", "none" },
+        } },
+    });
+    assert(f.pg(1, 1).pg_minsize == 2);
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+
+    printf("test_modify_pool_pg_minsize passed\n");
+}
+
 int main(int narg, char *args[])
 {
     test_load_global_config();
@@ -6501,5 +6540,6 @@ int main(int narg, char *args[])
     test_peering_waits_for_config_watch();
     test_load_pgs_forgets_removed_inodes();
     test_primary_rw_range_overflow();
+    test_modify_pool_pg_minsize();
     return 0;
 }

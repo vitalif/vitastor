@@ -458,6 +458,7 @@ void osd_t::apply_pg_locks_localize_only()
         }
         auto & pool_cfg = pool_it->second;
         auto & pg = pp.second;
+        bool need_repeer = false;
         auto old_disable_pg_locks = pg.disable_pg_locks;
         pg.disable_pg_locks = pg_locks_localize_only &&
             (pool_cfg.scheme != POOL_SCHEME_REPLICATED ||
@@ -466,16 +467,22 @@ void osd_t::apply_pg_locks_localize_only()
         {
             // Relock PG
             printf("[PG %u/%u] Repeer to enable PG locks\n", pg.pool_id, pg.pg_num);
-            repeer_pg(pg);
+            need_repeer = true;
         }
-        else if (pg.pg_minsize != pool_cfg.pg_minsize &&
-            (pg.state == PG_INCOMPLETE) != (pg.pg_cursize < pool_cfg.pg_minsize))
+        if (pg.pg_minsize != pool_cfg.pg_minsize)
         {
-            // Repeer PG with the new pg_minsize
-            printf("[PG %u/%u] Repeer to apply pg_minsize\n", pg.pool_id, pg.pg_num);
+            // Always update the effective pg_minsize, even if completeness doesn't change
+            bool completeness_changed = (pg.state == PG_INCOMPLETE) != (pg.pg_cursize < pool_cfg.pg_minsize);
             pg.pg_minsize = pool_cfg.pg_minsize;
-            repeer_pg(pg);
+            if (completeness_changed)
+            {
+                // Repeer PG with the new pg_minsize
+                printf("[PG %u/%u] Repeer to apply pg_minsize\n", pg.pool_id, pg.pg_num);
+                need_repeer = true;
+            }
         }
+        if (need_repeer)
+            repeer_pg(pg);
     }
 }
 
