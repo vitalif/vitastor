@@ -4,6 +4,9 @@
 package vitastor
 
 import (
+    "fmt"
+    "os"
+    "path/filepath"
     "reflect"
     "testing"
 
@@ -69,5 +72,58 @@ func TestCollectActiveNFS(t *testing.T)
     if (!reflect.DeepEqual(got, want))
     {
         t.Fatalf("unexpected active NFS mounts: got %#v, want %#v", got, want)
+    }
+}
+
+func TestIsNfsRootMounted(t *testing.T)
+{
+    ns := &NodeServer{
+        mounter: mount.NewFakeMounter([]mount.MountPoint{
+            { Device: "127.0.0.1:/", Path: "/mnt/nfs-root", Type: "nfs" },
+            { Device: "127.0.0.1:/", Path: "/mnt/nfs4-root", Type: "nfs4" },
+            { Device: "/dev/sdb", Path: "/mnt/local", Type: "ext4" },
+        }),
+    }
+    for _, c := range []struct {
+        path string
+        want bool
+    }{
+        { "/mnt/nfs-root", true },
+        { "/mnt/nfs-root/", true },
+        { "/mnt/nfs4-root", true },
+        { "/mnt/local", false },
+        { "/mnt/not-mounted", false },
+    }{
+        got, err := ns.isNfsRootMounted(c.path)
+        if (err != nil || got != c.want)
+        {
+            t.Fatalf("isNfsRootMounted(%q) = %v, %v; want %v, nil", c.path, got, err, c.want)
+        }
+    }
+}
+
+func TestNfsDaemonAlive(t *testing.T)
+{
+    dir := t.TempDir()
+    pidFile := filepath.Join(dir, "test.pid")
+    if (nfsDaemonAlive(pidFile))
+    {
+        t.Fatalf("missing pid file reported as alive")
+    }
+    if (os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600) != nil)
+    {
+        t.Fatalf("failed to write pid file")
+    }
+    if (!nfsDaemonAlive(pidFile))
+    {
+        t.Fatalf("current process pid reported as dead")
+    }
+    if (os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n", 99999999)), 0600) != nil)
+    {
+        t.Fatalf("failed to write dead pid file")
+    }
+    if (nfsDaemonAlive(pidFile))
+    {
+        t.Fatalf("non-existent pid reported as alive")
     }
 }

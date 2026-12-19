@@ -419,11 +419,19 @@ func (ns *NodeServer) checkNfsState(stateFile string)
         // This is a stale state file. Remove the root staging mount before
         // stopping the daemon, otherwise a dead hidden NFS mount may remain.
         klog.Warningf("state file %v contains stale mount at port %d, removing it", stateFile, state.Port)
-        err = mount.CleanupMountPoint(state.Path, ns.mounter, false)
-        if (err != nil)
+        mounted, merr := ns.isNfsRootMounted(state.Path)
+        if (merr != nil)
         {
-            klog.Errorf("failed to unmount stale NFS mount %v: %v", state.Path, err)
-            return
+            klog.Warningf("failed to list mounts while removing stale NFS state %v: %v", stateFile, merr)
+        }
+        else if (mounted)
+        {
+            err = mount.CleanupMountPoint(state.Path, ns.mounter, false)
+            if (err != nil)
+            {
+                klog.Errorf("failed to unmount stale NFS mount %v: %v", state.Path, err)
+                return
+            }
         }
         ns.stopNFS(stateFile, pidFile)
         return
@@ -437,22 +445,7 @@ func (ns *NodeServer) checkNfsState(stateFile string)
     }
     if (!exists)
     {
-        // Restart vitastor-nfs server
-        klog.Warningf("restarting NFS server for FS %v at port %v", state.FsName, state.Port)
-        _, _, err := system(
-            "/usr/bin/vitastor-nfs", "start",
-            "--pidfile", pidFile,
-            "--bind", "127.0.0.1",
-            "--port", fmt.Sprintf("%d", state.Port),
-            "--config_path", state.ConfigPath,
-            "--fs", state.FsName,
-            "--pool", state.Pool,
-            "--portmap", "0",
-        )
-        if (err != nil)
-        {
-            klog.Warningf("failed to restart NFS server for FS %v: %v", state.FsName, err)
-        }
+        ns.restartNFS(state, pidFile)
     }
 }
 
@@ -747,13 +740,42 @@ func (ns *NodeServer) mountNFS(ctxVars map[string]string) (string, error)
     pidFile := ns.stateDir+"vitastor-nfs-"+nfsHash+".pid"
     mountPath := ns.nfsStageDir+"/"+nfsHash
     state, err := ns.readNfsState(stateFile, true)
-    if (state != nil)
-    {
-        return state.Path, nil
-    }
     if (err != nil)
     {
         return "", err
+    }
+    if (state != nil)
+    {
+        mounted, merr := ns.isNfsRootMounted(state.Path)
+        if (merr != nil)
+        {
+            klog.Warningf("failed to list mounts while checking NFS state %v: %v", stateFile, merr)
+        }
+        if (filepath.Clean(state.Path) == filepath.Clean(mountPath) && mounted)
+        {
+            if (nfsDaemonAlive(pidFile))
+            {
+                return state.Path, nil
+            }
+            if (ns.restartNFS(state, pidFile) == nil)
+            {
+                return state.Path, nil
+            }
+        }
+        // The state file may be left over from a crash between writing it and
+        // mounting NFS, or the daemon/mount may be gone. Clean it up and remount
+        // instead of trusting state.Path as an NFS mount.
+        klog.Warningf("removing stale NFS state %v (path %v, port %d)", stateFile, state.Path, state.Port)
+        if (mounted)
+        {
+            err = mount.CleanupMountPoint(state.Path, ns.mounter, false)
+            if (err != nil)
+            {
+                klog.Errorf("failed to unmount stale NFS mount %v: %v", state.Path, err)
+                return "", err
+            }
+        }
+        ns.stopNFS(stateFile, pidFile)
     }
     err = os.MkdirAll(mountPath, 0777)
     if (err != nil)
@@ -836,13 +858,70 @@ func (ns *NodeServer) checkStopNFS(ctxVars map[string]string)
         return
     }
     // All volume mounts are detached, unmount the root mount and kill the server
-    err = mount.CleanupMountPoint(mountPath, ns.mounter, false)
-    if (err != nil)
+    mounted, merr := ns.isNfsRootMounted(mountPath)
+    if (merr != nil)
     {
-        klog.Errorf("failed to unmount %v: %v", mountPath, err)
-        return
+        klog.Warningf("failed to list mounts while stopping NFS state %v: %v", stateFile, merr)
+    }
+    else if (mounted)
+    {
+        err = mount.CleanupMountPoint(mountPath, ns.mounter, false)
+        if (err != nil)
+        {
+            klog.Errorf("failed to unmount %v: %v", mountPath, err)
+            return
+        }
     }
     ns.stopNFS(stateFile, pidFile)
+}
+
+func nfsDaemonAlive(pidFile string) bool
+{
+    proc, err := findByPidFile(pidFile)
+    if (err != nil)
+    {
+        return false
+    }
+    return proc.Signal(syscall.Signal(0)) == nil
+}
+
+func (ns *NodeServer) restartNFS(state *NfsState, pidFile string) error
+{
+    klog.Warningf("restarting NFS server for FS %v at port %v", state.FsName, state.Port)
+    _, _, err := system(
+        "/usr/bin/vitastor-nfs", "start",
+        "--pidfile", pidFile,
+        "--bind", "127.0.0.1",
+        "--port", fmt.Sprintf("%d", state.Port),
+        "--config_path", state.ConfigPath,
+        "--fs", state.FsName,
+        "--pool", state.Pool,
+        "--portmap", "0",
+    )
+    if (err != nil)
+    {
+        klog.Warningf("failed to restart NFS server for FS %v: %v", state.FsName, err)
+    }
+    return err
+}
+
+func (ns *NodeServer) isNfsRootMounted(path string) (bool, error)
+{
+    mounts, err := ns.mounter.List()
+    if (err != nil)
+    {
+        return false, err
+    }
+    cleanPath := filepath.Clean(path)
+    for _, mnt := range mounts
+    {
+        if (filepath.Clean(mnt.Path) == cleanPath && mnt.Device == "127.0.0.1:/" &&
+            (mnt.Type == "nfs" || mnt.Type == "nfs4"))
+        {
+            return true, nil
+        }
+    }
+    return false, nil
 }
 
 func (ns *NodeServer) stopNFS(stateFile, pidFile string)
