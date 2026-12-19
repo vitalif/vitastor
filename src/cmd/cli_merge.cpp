@@ -402,7 +402,7 @@ struct snap_merger_t
                     for (object_id obj: objects)
                     {
                         merge_offsets.insert(obj.stripe - obj.stripe % target_block_size);
-                        for (int i = target_block_size; i < layer_block; i += target_block_size)
+                        for (uint64_t i = target_block_size; i < layer_block; i += target_block_size)
                         {
                             merge_offsets.insert(obj.stripe - obj.stripe % target_block_size + i);
                         }
