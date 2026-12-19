@@ -1,3 +1,6 @@
+// Copyright (c) Vitaliy Filippov, 2019+
+// License: VNPL-1.1 (see README.md for details)
+
 // Regression test: rm-osd history update retry after a CAS conflict must rebuild
 // from the unmutated pool_config cache, wait retry_wait and send the updated
 // history transaction instead of silently reporting success.
@@ -54,7 +57,7 @@ static void configure_pool(etcd_state_client_mock_t *mock)
     });
 }
 
-int main(int argc, char *argv[])
+void test_rm_osd_history_retry()
 {
     timerfd_manager_t *cli_tfd = new timerfd_manager_t([](int fd, bool wr, std::function<void(int, int)> callback){});
     etcd_mock_t store;
@@ -146,5 +149,10 @@ int main(int argc, char *argv[])
     delete cli;
     delete cli_tfd;
     printf("[ok] rm-osd history retry after CAS conflict\n");
+}
+
+int main(int argc, char *argv[])
+{
+    test_rm_osd_history_retry();
     return 0;
 }

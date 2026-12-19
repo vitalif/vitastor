@@ -46,6 +46,16 @@ add_library(vitastor_cli STATIC
 target_compile_options(vitastor_cli PUBLIC -fPIC)
 target_include_directories(vitastor_cli PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 
+# test_cli
+add_executable(test_cli
+	EXCLUDE_FROM_ALL
+	../test/test_cli.cpp
+	../client/etcd_state_client_mock.cpp
+)
+target_link_libraries(test_cli vitastor_client_int)
+add_dependencies(build_tests test_cli)
+add_test(NAME test_cli COMMAND test_cli)
+
 # vitastor-cli
 add_executable(vitastor-cli
 	cli.cpp

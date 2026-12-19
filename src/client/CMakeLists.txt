@@ -139,22 +139,3 @@ target_link_libraries(test_cluster_client vitastor_common ${LIBURING_LIBRARIES} 
 target_include_directories(test_cluster_client BEFORE PUBLIC ${CMAKE_SOURCE_DIR}/src/test/mock)
 add_dependencies(build_tests test_cluster_client)
 add_test(NAME test_cluster_client COMMAND test_cluster_client)
-
-# test_cli_rm_osd_history
-add_executable(test_cli_rm_osd_history
-	EXCLUDE_FROM_ALL
-	../test/test_cli_rm_osd_history.cpp
-	cluster_client.cpp
-	cluster_client_list.cpp
-	cluster_client_wb.cpp
-	cluster_client_icache.cpp
-	../test/mock/messenger.cpp
-	../test/mock/vault.cpp
-	etcd_state_client_mock.cpp
-	../cmd/cli_common.cpp
-	../cmd/cli_rm_osd.cpp
-)
-target_link_libraries(test_cli_rm_osd_history vitastor_common ${LIBURING_LIBRARIES} ${OPENSSL_LIBRARIES} ${ISAL_CRYPTO_LIBRARIES})
-target_include_directories(test_cli_rm_osd_history BEFORE PUBLIC ${CMAKE_SOURCE_DIR}/src/test/mock)
-add_dependencies(build_tests test_cli_rm_osd_history)
-add_test(NAME test_cli_rm_osd_history COMMAND test_cli_rm_osd_history)
