@@ -119,6 +119,17 @@ EOF
 )
 fi
 
-ssh_exec_and_log "$DST_HOST" "$MKIMAGE_CMD" "Error registering $IMAGE_NAME in $DST_HOST"
+DELIMAGE_CMD=$(cat <<EOF
+    vitastor-cli $CLI rm "$IMAGE_NAME"
+EOF
+)
+
+rc=0
+ssh_exec_and_log_no_error "$DST_HOST" "$MKIMAGE_CMD" "Error registering $IMAGE_NAME in $DST_HOST" || rc=$?
+
+if [ $rc != 0 ]; then
+    ssh_exec_and_log_no_error "$DST_HOST" "$DELIMAGE_CMD" "Error removing image $IMAGE_NAME in $DST_HOST" || true
+    exit $rc
+fi
 
 echo "$IMAGE_NAME"
