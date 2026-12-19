@@ -345,6 +345,9 @@ help:
         if (recover)
         {
             recover_device(req_dev_num);
+            // The kernel keeps the pre-crash device capacity across recovery, so
+            // always reconcile it with the current image size once the device starts
+            size_changed = true;
         }
         else
         {
