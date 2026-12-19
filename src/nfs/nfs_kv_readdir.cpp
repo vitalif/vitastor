@@ -147,7 +147,7 @@ resume_1:
         if (st->cookie == 0)
         {
             auto fh = kv_fh(st->dir_ino);
-            auto entry_size = 20 + 4/*len_pad4(".")*/ + (st->is_plus ? 8 + 88 + len_pad4(fh.size()) : 0);
+            auto entry_size = 24 + 4/*len_pad4(".")*/ + (st->is_plus ? 8 + 88 + len_pad4(fh.size()) : 0);
             if (st->reply_size + entry_size > st->maxcount)
             {
                 auto cb = std::move(st->cb);
@@ -188,8 +188,9 @@ resume_2:
                 return;
             }
         }
-        auto fh = kv_fh(st->parent_ino);
-        auto entry_size = 20 + 4/*len_pad4("..")*/ + (st->is_plus ? 8 + 88 + len_pad4(fh.size()) : 0);
+        uint64_t dotdot_ino = st->parent_ino ? st->parent_ino : st->dir_ino;
+        auto fh = kv_fh(dotdot_ino);
+        auto entry_size = 24 + 4/*len_pad4("..")*/ + (st->is_plus ? 8 + 88 + len_pad4(fh.size()) : 0);
         if (st->reply_size + entry_size > st->maxcount)
         {
             st->eof = false;
@@ -199,13 +200,12 @@ resume_2:
         }
         entryplus3 dotdot = {};
         dotdot.name = xdr_copy_string(st->rop->xdrs, "..");
-        dotdot.fileid = st->dir_ino;
+        dotdot.fileid = dotdot_ino;
         dotdot.cookie = 2;
         dotdot.name_attributes = (post_op_attr){
             // FIXME: maybe do not read parent attributes and leave them to a GETATTR?
             .attributes_follow = 1,
-            .attributes = get_kv_attributes(st->self->parent,
-                st->parent_ino ? st->parent_ino : st->dir_ino,
+            .attributes = get_kv_attributes(st->self->parent, dotdot_ino,
                 st->parent_ino ? st->parent_ientry : st->ientry),
         };
         dotdot.name_handle = (post_op_fh3){
@@ -282,11 +282,11 @@ resume_3:
                 st->self->nfs_fd, st->dir_ino, st->cur_cookie, name.c_str());
         }
         auto fh = kv_fh(ino);
-        // 1 entry3 is (8+4+(filename_len+3)/4*4+8) bytes
-        // 1 entryplus3 is (8+4+(filename_len+3)/4*4+8
+        // 1 entry3 is (8+4+(filename_len+3)/4*4+8+4 nextentry) bytes
+        // 1 entryplus3 is (8+4+(filename_len+3)/4*4+8+4
         //   + 4+(name_attributes ? (sizeof(fattr3) = 84) : 0)
         //   + 4+(name_handle ? 4+(handle_len+3)/4*4 : 0)) bytes
-        auto entry_size = 20 + len_pad4(name.size()) + (st->is_plus ? 8 + 88 + len_pad4(fh.size()) : 0);
+        auto entry_size = 24 + len_pad4(name.size()) + (st->is_plus ? 8 + 88 + len_pad4(fh.size()) : 0);
         if (st->reply_size + entry_size > st->maxcount)
         {
             st->eof = false;
