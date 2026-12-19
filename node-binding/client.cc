@@ -1293,16 +1293,19 @@ NAN_METHOD(NodeVitastorKVListing::Next)
         auto req = list->iter;
         list->iter = NULL;
         Nan::HandleScope scope;
-        Nan::Callback nanCallback(Nan::New(req->callback));
-        v8::Local<v8::Value> args[3];
-        args[0] = Nan::New<v8::Int32>(res);
-        args[1] = !res ? v8::Local<v8::Value>(Nan::New<v8::String>(key).ToLocalChecked()) : v8::Local<v8::Value>(Nan::Null());
-        args[2] = !res ? v8::Local<v8::Value>(Nan::New<v8::String>(value).ToLocalChecked()) : v8::Local<v8::Value>(Nan::Null());
-        nanCallback.Call(3, args, req);
-        if (list->iter)
-            delete req;
-        else
-            list->iter = req;
+        if (req)
+        {
+            Nan::Callback nanCallback(Nan::New(req->callback));
+            v8::Local<v8::Value> args[3];
+            args[0] = Nan::New<v8::Int32>(res);
+            args[1] = !res ? v8::Local<v8::Value>(Nan::New<v8::String>(key).ToLocalChecked()) : v8::Local<v8::Value>(Nan::Null());
+            args[2] = !res ? v8::Local<v8::Value>(Nan::New<v8::String>(value).ToLocalChecked()) : v8::Local<v8::Value>(Nan::Null());
+            nanCallback.Call(3, args, req);
+            if (list->iter)
+                delete req;
+            else
+                list->iter = req;
+        }
         list->kv->Unref();
     });
 #if !defined VITASTOR_C_API_VERSION || VITASTOR_C_API_VERSION < 5
