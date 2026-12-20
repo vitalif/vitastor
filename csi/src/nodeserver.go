@@ -736,11 +736,16 @@ func (ns *NodeServer) NodeUnstageVolume(ctx context.Context, req *csi.NodeUnstag
     return &csi.NodeUnstageVolumeResponse{}, nil
 }
 
+func getNfsHash(ctxVars map[string]string) string
+{
+    sum := sha1.Sum([]byte(ctxVars["configPath"]+":fs:"+ctxVars["vitastorfs"]+":"+ctxVars["pool"]))
+    return hex.EncodeToString(sum[:])
+}
+
 // Mount or check if NFS is already mounted
 func (ns *NodeServer) mountNFS(ctxVars map[string]string) (string, error)
 {
-    sum := sha1.Sum([]byte(ctxVars["configPath"]+":fs:"+ctxVars["vitastorfs"]))
-    nfsHash := hex.EncodeToString(sum[:])
+    nfsHash := getNfsHash(ctxVars)
     stateFile := ns.stateDir+"vitastor-nfs-"+nfsHash+".json"
     pidFile := ns.stateDir+"vitastor-nfs-"+nfsHash+".pid"
     mountPath := ns.nfsStageDir+"/"+nfsHash
@@ -756,7 +761,8 @@ func (ns *NodeServer) mountNFS(ctxVars map[string]string) (string, error)
         {
             klog.Warningf("failed to list mounts while checking NFS state %v: %v", stateFile, merr)
         }
-        if (filepath.Clean(state.Path) == filepath.Clean(mountPath) && mounted)
+        if (state.Pool == ctxVars["pool"] &&
+            filepath.Clean(state.Path) == filepath.Clean(mountPath) && mounted)
         {
             if (nfsDaemonAlive(pidFile))
             {
@@ -843,8 +849,7 @@ func (ns *NodeServer) mountNFS(ctxVars map[string]string) (string, error)
 // Mount or check if NFS is already mounted
 func (ns *NodeServer) checkStopNFS(ctxVars map[string]string)
 {
-    sum := sha1.Sum([]byte(ctxVars["configPath"]+":fs:"+ctxVars["vitastorfs"]))
-    nfsHash := hex.EncodeToString(sum[:])
+    nfsHash := getNfsHash(ctxVars)
     stateFile := ns.stateDir+"vitastor-nfs-"+nfsHash+".json"
     pidFile := ns.stateDir+"vitastor-nfs-"+nfsHash+".pid"
     mountPath := ns.nfsStageDir+"/"+nfsHash

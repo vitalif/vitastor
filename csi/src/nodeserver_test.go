@@ -13,6 +13,21 @@ import (
     "k8s.io/utils/mount"
 )
 
+func TestNfsHashIncludesPool(t *testing.T)
+{
+    a := getNfsHash(map[string]string{ "configPath": "/etc/vitastor/vitastor.conf", "vitastorfs": "testfs", "pool": "poolA" })
+    b := getNfsHash(map[string]string{ "configPath": "/etc/vitastor/vitastor.conf", "vitastorfs": "testfs", "pool": "poolB" })
+    if a == b
+    {
+        t.Fatalf("NFS state hash must differ for different pools: %s", a)
+    }
+    a2 := getNfsHash(map[string]string{ "configPath": "/etc/vitastor/vitastor.conf", "vitastorfs": "testfs", "pool": "poolA" })
+    if a != a2
+    {
+        t.Fatalf("NFS state hash must be stable: %s != %s", a, a2)
+    }
+}
+
 func TestCollectActiveNFS(t *testing.T)
 {
     mounts := []mount.MountInfo{
