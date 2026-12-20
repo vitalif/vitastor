@@ -114,7 +114,7 @@ static void kv_continue_create(kv_create_state *st, int state)
     else if (state == 6) goto resume_6;
     if (st->self->parent->trace)
         fprintf(stderr, "[%d] CREATE %ju/%s ATTRS %s\n", st->self->nfs_fd, st->dir_ino, st->filename.c_str(), json11::Json(st->attrobj).dump().c_str());
-    if (st->filename == "" || st->filename.find("/") != std::string::npos)
+    if (!st->dir_ino || st->filename == "" || st->filename.find("/") != std::string::npos)
     {
         auto cb = std::move(st->cb);
         cb(-EINVAL);
