@@ -41,6 +41,17 @@ struct bs_test_t
         return bs->flusher;
     }
 
+    uint64_t journal_sector_refs(uint64_t sector)
+    {
+        auto it = bs->journal.used_sectors.find(sector);
+        return it == bs->journal.used_sectors.end() ? 0 : it->second;
+    }
+
+    uint64_t journal_used_start()
+    {
+        return bs->journal.used_start;
+    }
+
     uint64_t used_blocks()
     {
         return bs->used_blocks;
@@ -1715,6 +1726,100 @@ static void test_read_journal_small_write_without_csums()
     assert(memcheck(rd.buf + 4096, 0xAA, 4096));
     free(rd.buf);
     free(buf);
+}
+
+// A read of a journal-resident small write with padded checksum blocks must hold
+// a journal sector reference until the read completes, so that flush/trim can't
+// reuse the sector while the read is still in flight.
+static void test_padded_journal_read_pins_sector()
+{
+    printf("\n-- test_padded_journal_read_pins_sector\n");
+
+    bs_test_t test;
+    test.default_cfg();
+    test.config["inmemory_journal"] = "0";
+    test.config["data_csum_type"] = "crc32c";
+    test.config["csum_block_size"] = "16384";
+    test.init();
+
+    object_id oid = { .inode = 1, .stripe = 0 };
+    blockstore_op_t op = {};
+    op.opcode = BS_OP_WRITE_STABLE;
+    op.oid = oid;
+    op.version = 1;
+    op.offset = 0;
+    op.len = 128*1024;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, op.len);
+    memset(op.buf, 0xAA, op.len);
+    test.exec_op(&op);
+    assert(op.retval == (int)op.len);
+    test.force_compaction();
+
+    // Small write stays in the journal
+    memset(op.buf, 0xBB, 4096);
+    op.version = 2;
+    op.offset = 0;
+    op.len = 4096;
+    test.exec_op(&op);
+    assert(op.retval == (int)op.len);
+    auto *de = test.find_dirty_entry(oid, 2);
+    assert(de && de->journal_sector);
+    uint64_t sector = de->journal_sector;
+    assert(test.journal_sector_refs(sector) == 1);
+
+    // Hold the padded journal read of v2
+    ring_data_t *held_read = NULL;
+    test.sqe_handler = [&](io_uring_sqe *sqe)
+    {
+        if (!held_read && sqe->fd == MOCK_DATA_FD && sqe->opcode == IORING_OP_READV &&
+            sqe->off >= test.dsk().journal_offset &&
+            sqe->off < test.dsk().journal_offset + test.dsk().journal_len)
+        {
+            bool ok = test.data_disk->submit(sqe);
+            assert(ok);
+            held_read = (ring_data_t*)sqe->user_data;
+            return true;
+        }
+        return false;
+    };
+    blockstore_op_t read_op = {};
+    read_op.opcode = BS_OP_READ;
+    read_op.oid = oid;
+    read_op.version = UINT64_MAX;
+    read_op.offset = 0;
+    read_op.len = 4096;
+    read_op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, read_op.len);
+    bool read_done = false;
+    read_op.callback = [&](blockstore_op_t *op) { read_done = true; };
+    test.bs->enqueue_op(&read_op);
+    int iters = 0;
+    while (!held_read)
+    {
+        test.ringloop->loop();
+        assert(++iters < 100000);
+    }
+    assert(test.journal_sector_refs(sector) == 2);
+
+    // Flush and trim while the read is still in flight: the read must keep the sector pinned
+    test.force_compaction();
+    assert(test.journal_sector_refs(sector) == 1);
+    assert(test.journal_used_start() <= sector);
+
+    // Release the read
+    test.ringloop->mark_completed(held_read);
+    iters = 0;
+    while (!read_done)
+    {
+        test.ringloop->loop();
+        assert(++iters < 100000);
+    }
+    test.sqe_handler = nullptr;
+    assert(read_op.retval == (int)read_op.len);
+    assert(memcheck(read_op.buf, 0xBB, 4096));
+    assert(test.journal_sector_refs(sector) == 0);
+
+    free(op.buf);
+    free(read_op.buf);
 }
 
 // Everything below the newest big write of an object is dead and has to be dropped
@@ -3490,6 +3595,7 @@ int main(int narg, char *args[])
     test_journal_write_order();
     test_first_write_keeps_journal_superblock();
     test_read_journal_small_write_without_csums();
+    test_padded_journal_read_pins_sector();
     test_delete_while_sync_in_flight();
     test_delete_after_append_to_flying_journal_sector();
     test_rollback_over_unsynced_write();
