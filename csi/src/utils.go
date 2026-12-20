@@ -395,6 +395,8 @@ func unmapVduseById(stateDir, vdpaId string)
     }
 }
 
+var ublkBinary = "/usr/bin/vitastor-ublk"
+
 func mapUblk(stateDir string, volName string, configPath string, readonly bool, recoverDev string) (string, error)
 {
     pidFile := ""
@@ -416,6 +418,17 @@ func mapUblk(stateDir string, volName string, configPath string, readonly bool, 
         pidFile = pidFd.Name()
         pidFd.Close()
     }
+    cleanupPid := func()
+    {
+        if info, statErr := os.Stat(pidFile); statErr == nil && info.Size() > 0
+        {
+            if killErr := killByPidFile(pidFile); killErr != nil
+            {
+                klog.Errorf("Failed to kill started vitastor-ublk: %v", killErr)
+            }
+        }
+        os.Remove(pidFile)
+    }
     // Map device via vitastor-ublk
     args := []string{
         "map", "--image", volName, "--pidfile", pidFile,
@@ -432,14 +445,16 @@ func mapUblk(stateDir string, volName string, configPath string, readonly bool, 
     {
         args = append(args, "--recover", recoverDev)
     }
-    stdout, stderr, err := system("/usr/bin/vitastor-ublk", args...)
+    stdout, stderr, err := system(ublkBinary, args...)
     if (err != nil)
     {
+        cleanupPid()
         return "", err
     }
     devicePath := strings.TrimSpace(string(stdout))
     if (devicePath == "")
     {
+        cleanupPid()
         return "", fmt.Errorf("vitastor-ublk did not return the name of the device. output: %s", stderr)
     }
     if (len(devicePath) >= 10 && devicePath[0:10] == "/dev/ublkb")
@@ -474,12 +489,11 @@ func mapUblk(stateDir string, volName string, configPath string, readonly bool, 
         }
         os.Remove(stateFile)
     }
-    killErr := killByPidFile(pidFile)
-    if (killErr != nil)
+    else
     {
-        klog.Errorf("Failed to kill started vitastor-ublk: %v", killErr)
+        err = fmt.Errorf("vitastor-ublk returned unexpected device path: %s", devicePath)
     }
-    os.Remove(pidFile)
+    cleanupPid()
     return "", err
 }
 
