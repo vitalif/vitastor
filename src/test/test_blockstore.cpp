@@ -3207,6 +3207,27 @@ static void test_stale_version_writes()
     }
 }
 
+void test_max_data_block_size()
+{
+    blockstore_disk_t dsk;
+    std::map<std::string, std::string> config;
+    config["block_size"] = std::to_string(MAX_DATA_BLOCK_SIZE);
+    dsk.parse_config(config);
+    assert(dsk.data_block_size == MAX_DATA_BLOCK_SIZE);
+    config["block_size"] = std::to_string(MAX_DATA_BLOCK_SIZE*2);
+    bool threw = false;
+    try
+    {
+        dsk.parse_config(config);
+    }
+    catch (const std::runtime_error & e)
+    {
+        threw = std::string(e.what()) == "Bad block size";
+    }
+    assert(threw);
+    printf("OK test_max_data_block_size\n");
+}
+
 int main(int narg, char *args[])
 {
     test_simple();
@@ -3249,5 +3270,6 @@ int main(int narg, char *args[])
     test_intent_write_during_compaction(false);
     test_nonmultiple_meta_area_restart();
     test_stale_version_writes();
+    test_max_data_block_size();
     return 0;
 }
