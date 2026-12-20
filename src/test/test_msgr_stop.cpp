@@ -24,6 +24,80 @@
 #include "osd_ops.h"
 
 #define SKIP_RETURN_CODE 77
+struct test_msgr_t : public osd_messenger_t
+{
+    using osd_messenger_t::hs_ctx;
+    using osd_messenger_t::gcm_enabled;
+    using osd_messenger_t::handle_connect_epoll;
+};
+
+struct test_hs_t : public msgr_handshake_i
+{
+    bool has_out = true;
+    bool init(bool) override { return true; }
+    ssize_t handle(uint8_t*, size_t) override { return 0; }
+    bool done() override { return false; }
+    uint8_t *get_out() override { return (uint8_t*)malloc(1); }
+    size_t out_size() override { return has_out ? 1 : 0; }
+    void eat_out(size_t) override {}
+    void reset_out() override { has_out = false; }
+    msgr_handshake_result_t get_result() override { return {}; }
+    std::string get_error() override { return ""; }
+};
+
+struct test_hs_ctx_t : public msgr_handshake_ctx_i
+{
+    msgr_handshake_i* create() override { return new test_hs_t(); }
+    bool init(const std::string &, const std::string &, const std::string &, const std::string &, const std::string &) override
+    {
+        return true;
+    }
+    std::string get_error() override { return ""; }
+    bool derive_kdf(const uint8_t*, size_t, const uint8_t*, size_t, const char*, uint8_t*, size_t) override
+    {
+        return true;
+    }
+};
+
+// A failed TLS handshake send must clear wanted_peers[osd].connecting and
+// arm the peer connect retry instead of leaving the peer stuck forever
+static void test_tls_failure_clears_connecting()
+{
+    printf("test_tls_failure_clears_connecting\n");
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int, bool, std::function<void(int, int)>) {});
+    test_msgr_t *msgr = new test_msgr_t();
+    msgr->osd_num = 1;
+    msgr->tfd = tfd;
+    msgr->ringloop = NULL;
+    msgr->repeer_pgs = [](osd_num_t) {};
+    msgr->parse_config(json11::Json::object{}, true);
+    msgr->gcm_enabled = true;
+    msgr->hs_ctx = new test_hs_ctx_t();
+
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    close(fds[1]);
+    auto *cl = new osd_client_t();
+    cl->client_id = msgr->next_client_id++;
+    cl->peer_fd = fds[0];
+    cl->peer_state = PEER_CONNECTING;
+    cl->osd_num = 2;
+    cl->connect_timeout_id = -1;
+    cl->in_buf = (uint8_t*)malloc_or_die(65536);
+    msgr->clients[cl->client_id] = cl;
+    msgr->clients_by_fd[fds[0]] = cl;
+    auto & wp = msgr->wanted_peers[2];
+    wp.address_list = json11::Json::array{ "127.0.0.1" };
+    wp.port = 1234;
+    wp.connecting = true;
+
+    msgr->handle_connect_epoll(fds[0]);
+    assert(!msgr->wanted_peers[2].connecting);
+
+    delete msgr;
+    delete tfd;
+    printf("test_tls_failure_clears_connecting passed\n");
+}
 
 // A connected loopback TCP pair with small buffers. The peer end is never read,
 // so a large enough send to `our_fd` stays pending, as to a host that went away.
@@ -263,6 +337,7 @@ static void test_invalid_osd_network()
 int main(int narg, char *args[])
 {
     test_invalid_osd_network();
+    test_tls_failure_clears_connecting();
     test_keepalive_catch_up();
     test_keepalive_after_stall();
     ring_loop_t *ringloop;

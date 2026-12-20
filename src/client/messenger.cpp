@@ -567,8 +567,11 @@ void osd_messenger_t::handle_connect_epoll(int peer_fd)
         handle_peer_epoll(peer_fd, epoll_events);
     });
     // Check OSD number
+    uint64_t client_id = cl->client_id;
     if (!init_tls_client(cl))
     {
+        stop_client(client_id);
+        on_connect_peer(peer_osd, -EPIPE, 0);
         return;
     }
     check_peer_config(cl);
