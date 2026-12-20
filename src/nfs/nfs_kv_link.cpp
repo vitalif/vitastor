@@ -15,6 +15,7 @@ struct nfs_kv_link_state
     uint64_t ino = 0;
     uint64_t dir_ino = 0;
     std::string filename;
+    std::string direntry_text;
     std::string ientry_text;
     json11::Json ientry;
     bool retrying = false;
@@ -78,8 +79,9 @@ resume_1:
     // Write the new direntry
     if (!st->retrying)
     {
+        st->direntry_text = json11::Json(json11::Json::object{ { "ino", st->ino } }).dump();
         st->self->parent->db->set(kv_direntry_key(st->dir_ino, st->filename),
-            json11::Json(json11::Json::object{ { "ino", st->ino } }).dump(), [st](int res)
+            st->direntry_text, [st](int res)
         {
             st->res = res;
             nfs_kv_continue_link(st, 2);
@@ -132,10 +134,13 @@ resume_3:
         {
             st->res2 = res;
             nfs_kv_continue_link(st, 4);
+        }, [st](int res, const std::string & old_value)
+        {
+            return res == 0 && old_value == st->direntry_text;
         });
         return;
 resume_4:
-        if (st->res2 < 0)
+        if (st->res2 < 0 && st->res2 != -EAGAIN)
         {
             fprintf(stderr, "Warning: failed to delete new linked direntry %ju/%s: %s (code %d)\n",
                 st->dir_ino, st->filename.c_str(), strerror(-st->res2), st->res2);
