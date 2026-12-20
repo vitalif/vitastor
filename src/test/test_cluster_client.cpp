@@ -1778,6 +1778,48 @@ static void test_on_ready_after_offline_ops()
     printf("[ok] on_ready after offline_ops test\n");
 }
 
+// Non-ringloop flush() must send OSD_OP_SYNC even when writeback_queue is empty.
+// A non-immediate write without writeback stays in dirty_buffers as CACHE_REPEATING/WRITTEN
+// and its primary OSD is recorded in dirty_osds, but it never enters writeback_queue.
+void test_nonringloop_flush_sends_sync()
+{
+    json11::Json config;
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int fd, bool wr, std::function<void(int, int)> callback){});
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, config, std::unique_ptr<etcd_state_client_t>(mock));
+
+    configure_single_pg_pool(mock, "none");
+    mock->resume();
+    pretend_connected(cli, 1);
+    cluster_client_test_t::continue_ops(cli);
+
+    // Complete a write without immediate commit; no SYNC has happened yet
+    int *r1 = test_write(cli, 0x1000, 0x1000, 0x55);
+    can_complete(r1);
+    cluster_client_test_t::continue_ops(cli);
+    pretend_op_completed(cli, find_op(cli, 1, OSD_OP_WRITE, 0x1000, 0x1000), 0);
+    check_completed(r1);
+    check_op_count(cli, 1, 0);
+
+    // flush() must now send a SYNC to the dirty OSD
+    assert(!cli->flush());
+    osd_op_t *sync_op = find_op(cli, 1, OSD_OP_SYNC, 0, 0);
+    if (sync_op == NULL)
+    {
+        printf("error: non-ringloop flush() did not send OSD_OP_SYNC despite dirty_osds\n");
+    }
+    assert(sync_op != NULL);
+    pretend_op_completed(cli, sync_op, 0);
+    assert(cli->flush());
+    check_op_count(cli, 1, 0);
+
+    delete cli;
+    delete tfd;
+    printf("[ok] non-ringloop flush sends sync test\n");
+}
+
 int main(int narg, char *args[])
 {
     test1();
@@ -1801,5 +1843,6 @@ int main(int narg, char *args[])
     test_list_pool_without_pgs();
     test_on_ready_after_offline_ops();
     test_list_fallback_empty_peers();
+    test_nonringloop_flush_sends_sync();
     return 0;
 }

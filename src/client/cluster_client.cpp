@@ -740,14 +740,14 @@ bool cluster_client_t::flush()
         if (wb->writeback_queue.size())
         {
             wb->start_writebacks(this, 0);
-            cluster_op_t *sync = new cluster_op_t;
-            sync->opcode = OSD_OP_SYNC;
-            sync->callback = [](cluster_op_t *sync)
-            {
-                delete sync;
-            };
-            execute(sync);
         }
+        cluster_op_t *sync = new cluster_op_t;
+        sync->opcode = OSD_OP_SYNC;
+        sync->callback = [](cluster_op_t *sync)
+        {
+            delete sync;
+        };
+        execute(sync);
         return op_queue_head == NULL;
     }
     bool sync_done = false;
