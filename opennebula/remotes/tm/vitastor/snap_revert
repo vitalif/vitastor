@@ -68,11 +68,26 @@ fi
 # Revert to snapshot (== remove current image and recreate it as a clone)
 #-------------------------------------------------------------------------------
 
+UNIQ="$$.$(date +%s%N)"
+TMP_NAME="${SRC_IMAGE}.revert.${UNIQ}"
+OLD_NAME="${SRC_IMAGE}.old.${UNIQ}"
+
 SNAP_REVERT_CMD=$(cat <<EOF
     set -e
     $CLI ls --json "$SRC_IMAGE@$SNAP_ID" | jq -s -e '[ .[][] | select(.name == "$SRC_IMAGE@$SNAP_ID") ] | length > 0'
-    $CLI rm "$SRC_IMAGE" || true
-    $CLI create --parent "$SRC_IMAGE@$SNAP_ID" "$SRC_IMAGE"
+    $CLI create --parent "$SRC_IMAGE@$SNAP_ID" "$TMP_NAME"
+    if ! $CLI modify "$SRC_IMAGE" --rename "$OLD_NAME"; then
+        $CLI rm "$TMP_NAME" || true
+        exit 1
+    fi
+    if ! $CLI modify "$TMP_NAME" --rename "$SRC_IMAGE"; then
+        if ! $CLI modify "$OLD_NAME" --rename "$SRC_IMAGE"; then
+            echo "Failed to restore $SRC_IMAGE, old image is $OLD_NAME" >&2
+        fi
+        $CLI rm "$TMP_NAME" || true
+        exit 1
+    fi
+    $CLI rm "$OLD_NAME"
 EOF
 )
 
