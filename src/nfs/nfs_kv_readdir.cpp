@@ -255,6 +255,12 @@ resume_2:
         st->self->parent->db->list_next(st->list_handle, NULL);
         return;
 resume_3:
+        if (st->res < 0 && st->res != -ENOENT)
+        {
+            st->self->parent->db->list_close(st->list_handle);
+            st->list_handle = NULL;
+            break;
+        }
         if (st->res == -ENOENT || st->cur_key.size() < st->prefix.size() || st->cur_key.substr(0, st->prefix.size()) != st->prefix)
         {
             st->self->parent->db->list_close(st->list_handle);
@@ -314,6 +320,12 @@ resume_3:
 resume_4:
     while (st->getattr_running > 0)
     {
+        return;
+    }
+    if (st->res < 0 && st->res != -ENOENT)
+    {
+        auto cb = std::move(st->cb);
+        cb(st->res);
         return;
     }
     void *prev = NULL;

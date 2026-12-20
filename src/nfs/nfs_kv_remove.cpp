@@ -192,7 +192,8 @@ resume_3:
         return;
 resume_4:
         st->prefix = kv_direntry_key(st->ino, "");
-        if (st->res == -ENOENT || st->list_key.size() < st->prefix.size() || st->list_key.substr(0, st->prefix.size()) != st->prefix)
+        if (st->res == -ENOENT || (st->res >= 0 &&
+            (st->list_key.size() < st->prefix.size() || st->list_key.substr(0, st->prefix.size()) != st->prefix)))
         {
             // OK, directory is empty
         }

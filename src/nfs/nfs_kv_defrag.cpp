@@ -320,7 +320,9 @@ void kv_fs_defrag_all_t::run(int st)
     list_shared = proxy->db->list_start("shared", kv_prefix_end("shared"));
     proxy->db->list_next(list_shared, [this](int res, const std::string & key, const std::string & value)
     {
-        if (res == -ENOENT || key.substr(0, 6) != "shared")
+        if (res < 0 && res != -ENOENT)
+            this->res = res;
+        else if (res == -ENOENT || key.substr(0, 6) != "shared")
             this->res = -ENOENT;
         else
         {
