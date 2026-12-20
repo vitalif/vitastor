@@ -538,6 +538,11 @@ out_wakeup:
             cl->recv_flags.erase(cl->recv_flags.begin(), cl->recv_flags.begin()+i);
             if (!cl->recv_list.size() && !handle_finished_op(cl))
             {
+                if (cl->io_error)
+                {
+                    cl->read_msg.msg_iovlen = 0;
+                    stop_client(cl->client_id);
+                }
                 goto out_wakeup;
             }
         }

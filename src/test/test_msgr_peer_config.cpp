@@ -22,6 +22,11 @@ struct test_messenger_t : public osd_messenger_t
     {
         check_peer_config(cl);
     }
+
+    void finish_long_read(osd_client_t *cl, int result)
+    {
+        handle_read(result, cl);
+    }
 };
 
 static std::string valid_config(uint64_t osd_num, uint64_t protocol_version)
@@ -99,6 +104,39 @@ static void check_case(const char *name, const std::string & body, bool hook_res
     delete msgr;
 }
 
+static void test_long_data_checksum_mismatch()
+{
+    printf("long data checksum mismatch disconnects client\n");
+    timerfd_manager_t tfd([](int, bool, std::function<void(int, int)>) {});
+    test_messenger_t *msgr = new test_messenger_t();
+    msgr->osd_num = 1;
+    msgr->tfd = &tfd;
+    msgr->repeer_pgs = [](osd_num_t) {};
+    const uint64_t client_id = msgr->next_client_id++;
+    osd_client_t *cl = new osd_client_t();
+    cl->client_id = client_id;
+    cl->peer_state = PEER_CONNECTED;
+    cl->peer_fd = -1;
+    cl->refs = 2; // read request reference + one more (in-flight send) keeping the client alive
+    cl->in_buf = (uint8_t*)malloc_or_die(65536);
+    cl->proto_csum_status = MSGR_CSUM_FULL;
+    cl->read_op = new osd_op_t();
+    cl->read_op->op_type = OSD_OP_IN;
+    cl->read_op_pos = OSD_PACKET_SIZE;
+    cl->read_op_size = 0;
+    cl->read_csum_state = XXH3_createState();
+    XXH3_64bits_reset(cl->read_csum_state);
+    cl->read_op->csum = XXH3_64bits_digest(cl->read_csum_state) ^ 1;
+    cl->read_iov.iov_base = (uint8_t*)1; // direct receive path
+    cl->read_msg.msg_iovlen = 1;
+    msgr->clients[client_id] = cl;
+    msgr->finish_long_read(cl, 1);
+    assert(cl->io_error);
+    assert(cl->read_msg.msg_iovlen == 0);
+    assert(cl->peer_state == PEER_STOPPED);
+    delete msgr;
+}
+
 int main(int narg, char *args[])
 {
     check_case("malformed JSON rejected", "{", true, 0, false);
@@ -129,6 +167,7 @@ int main(int narg, char *args[])
     };
     merged = osd_messenger_t::merge_configs(cli_cfg, file_cfg, global_cfg, osd_cfg);
     assert(merged["min_zerocopy_send_size"].int64_value() == 0);
+    test_long_data_checksum_mismatch();
     printf("OK\n");
     return 0;
 }
