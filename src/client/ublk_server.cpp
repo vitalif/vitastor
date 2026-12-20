@@ -22,6 +22,11 @@
 
 const char *exe_name = NULL;
 
+// Kernel-internal ENOTSUPP is not exposed by all userspace headers
+#ifndef ENOTSUPP
+#define ENOTSUPP 524
+#endif
+
 const char *help_text =
     "Vitastor ublk server " VITASTOR_VERSION "\n"
     "(c) Vitaliy Filippov, 2025+ (VNPL-1.1)\n"
@@ -610,8 +615,9 @@ protected:
         }
         // Check features
         int res = sync_ublk_cmd(UBLK_U_CMD_GET_FEATURES, &ublk_features, 8, 0);
-        if (res == -EOPNOTSUPP)
+        if (res == -EOPNOTSUPP || res == -ENODEV || res == -ENOTSUPP)
         {
+            // Linux 6.0-6.4 lacks GET_FEATURES and returns ENODEV or ENOTSUPP for it
             new_opcodes = false;
         }
         else if (res != 0)
