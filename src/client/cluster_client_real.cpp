@@ -125,7 +125,7 @@ void cluster_client_t::vault_load_keys()
             std::string err;
             json11::Json data;
             response->parse_json_response(err, data);
-            vault_parse_secret(key_id, err, data);
+            vault_parse_secret(key_id, err, data, response->status_code);
         }
     );
 }

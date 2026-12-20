@@ -217,7 +217,7 @@ protected:
     bool vault_check_token();
     void vault_load_keys();
     void vault_destroy();
-    void vault_parse_secret(const std::string & key_id, const std::string & err, json11::Json data);
+    void vault_parse_secret(const std::string & key_id, const std::string & err, json11::Json data, int http_status = 0);
 
     void on_load_config_hook(json11::Json::object & config);
     void on_load_pgs_hook(bool success);

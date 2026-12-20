@@ -1064,11 +1064,17 @@ void cluster_client_test_t::test_vault()
     assert(cli->vault_key_load_queue == std::vector<std::string>{"vault:key1"});
     cli->vault_key_load_queue.clear();
 
+    timespec now = {};
+    clock_gettime(CLOCK_REALTIME, &now);
+    cli->vault_token = "stale-token";
+    cli->vault_token_expire.tv_sec = now.tv_sec + 3600;
     can_complete(r1);
-    cli->vault_parse_secret("vault:key1", "HTTP 403 Forbidden", json11::Json());
+    cli->vault_parse_secret("vault:key1", "HTTP 403 Forbidden", json11::Json(), 403);
     check_op_count(cli, 1, 0);
     assert(*r1 == -EPERM);
     delete r1;
+    assert(cli->vault_token.empty());
+    assert(cli->vault_token_expire.tv_sec == 0);
 
     // Retry after error
 

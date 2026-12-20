@@ -230,7 +230,7 @@ std::shared_ptr<inode_cache_t> cluster_client_t::inode_cache_get(inode_t ino)
     return icache;
 }
 
-void cluster_client_t::vault_parse_secret(const std::string & key_id, const std::string & err, json11::Json data)
+void cluster_client_t::vault_parse_secret(const std::string & key_id, const std::string & err, json11::Json data, int http_status)
 {
     vault_loading = false;
     auto & k = vault_keys[key_id];
@@ -238,6 +238,13 @@ void cluster_client_t::vault_parse_secret(const std::string & key_id, const std:
     if (err != "")
     {
         k.key_state = VAULT_KEY_ERROR;
+        if (http_status == 401 || http_status == 403)
+        {
+            // The token was rejected (revoked or expired earlier than our local estimate).
+            // Drop it so the next retry logs in again instead of reusing a stale token.
+            vault_token.clear();
+            vault_token_expire = {};
+        }
         fprintf(stderr, "Vault %s%s%s request failed: %s\n", vault_url.c_str(),
             vault_secret_api_path.c_str(), key_id.c_str()+strlen(VAULT_KEY_PREFIX), err.c_str());
     }
