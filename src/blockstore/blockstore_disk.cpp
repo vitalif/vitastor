@@ -353,6 +353,18 @@ void blockstore_disk_t::check_lengths()
     {
         throw std::runtime_error("Journal is too small, need at least "+std::to_string(MIN_JOURNAL_SIZE)+" bytes");
     }
+    if (meta_format == BLOCKSTORE_META_FORMAT_HEAP)
+    {
+        // The heap store allocates small-write buffers from the journal area, with
+        // the largest small write being block_size - bitmap_granularity bytes.
+        uint64_t max_buffer_len = data_block_size - bitmap_granularity;
+        if (journal_len < max_buffer_len)
+        {
+            throw std::runtime_error("Journal is too small for the heap store, need at least "+
+                std::to_string(max_buffer_len)+" bytes (block_size - bitmap_granularity), have only "+
+                std::to_string(journal_len)+" bytes");
+        }
+    }
 }
 
 static int bs_openmode(const std::string & mode)

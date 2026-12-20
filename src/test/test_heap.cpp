@@ -2941,6 +2941,55 @@ void test_alloc_buffer()
     printf("OK test_alloc_buffer\n");
 }
 
+void test_heap_journal_geometry()
+{
+    auto init = [](blockstore_disk_t & dsk, const char *journal_size)
+    {
+        std::map<std::string, std::string> config;
+        config["meta_format"] = "3";
+        config["block_size"] = "8388608";
+        config["bitmap_granularity"] = "4096";
+        config["journal_size"] = journal_size;
+        dsk.parse_config(config);
+        dsk.data_device = "data";
+        dsk.meta_device = "meta";
+        dsk.journal_device = "journal";
+        dsk.data_device_size = 64*1024*1024;
+        dsk.meta_device_size = 4*1024*1024;
+        dsk.journal_device_size = 16*1024*1024;
+        dsk.disable_journal_fsync = dsk.disable_meta_fsync = true;
+        dsk.calc_lengths(true);
+        dsk.check_lengths();
+    };
+
+    // A valid 8 MiB block size with a 1 MiB journal must be rejected cleanly
+    // instead of aborting in multilist_alloc_t(count < maxn)
+    blockstore_disk_t dsk;
+    bool thrown = false;
+    try
+    {
+        init(dsk, "1048576");
+    }
+    catch (std::runtime_error & e)
+    {
+        thrown = true;
+        assert(strstr(e.what(), "Journal is too small for the heap store"));
+    }
+    assert(thrown);
+
+    // block_size - bitmap_granularity is the minimum accepted journal size
+    init(dsk, "8384512");
+    std::vector<uint8_t> buffer_area(dsk.journal_len);
+    blockstore_heap_t heap(&dsk, buffer_area.data());
+    heap.finish_recheck();
+    uint64_t len = dsk.data_block_size - dsk.bitmap_granularity;
+    uint64_t pos = heap.find_free_buffer_area(len);
+    assert(pos == 0);
+    heap.use_buffer_area(1, pos, len);
+    assert(!heap.is_buffer_area_free(pos, len));
+    printf("OK test_heap_journal_geometry\n");
+}
+
 void test_full_alloc()
 {
     blockstore_disk_t dsk;
@@ -3942,6 +3991,7 @@ int main(int narg, char *args[])
     test_destructor_mvcc();
     test_rollback();
     test_alloc_buffer();
+    test_heap_journal_geometry();
     test_full_alloc();
     test_intent_write(true);
     test_intent_write(false);
