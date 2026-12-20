@@ -180,4 +180,20 @@ test_allow_missing_maxid();
 test_stale_maxid_cas();
 test_deny_non_creator();
 test_unchanged_roles();
+
+function test_monitor_legacy_pgs()
+{
+    const filter = new VitastorAuthFilter({ cfg: {} });
+    const mon = { user_type: 'mon' };
+    const put_txn = (key) => ({
+        compare: [],
+        success: [ { request_put: { key, value: '{}' } } ],
+    });
+    assert.notEqual(filter.filter_txn(mon, put_txn('/vitastor/pg/config')), null);
+    assert.notEqual(filter.filter_txn(mon, put_txn('/vitastor/config/pgs')), null);
+    // Other /config/ keys remain read-only for the monitor role
+    assert.equal(filter.filter_txn(mon, put_txn('/vitastor/config/pools')), null);
+}
+
+test_monitor_legacy_pgs();
 console.log('OK');

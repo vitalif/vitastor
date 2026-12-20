@@ -29,7 +29,7 @@ const static_perms = {
         prefixes: { '/config/': false, '/osd/': true, '/pg/state/': true, '/pg/history/': true, '/pgstats/': true },
     },
     mon: {
-        keys: { '/pg/config': true, '/stats': true, '/history/last_clean_pgs': true },
+        keys: { '/pg/config': true, '/config/pgs': true, '/stats': true, '/history/last_clean_pgs': true },
         prefixes: {
             '/config/': false, '/osd/': false, '/mon/': true, '/pg/history/': true,
             '/pg/stats/': true, '/pgstats/': true, '/inode/stats/': true, '/pool/stats/': true,
