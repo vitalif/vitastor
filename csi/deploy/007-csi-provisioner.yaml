@@ -132,6 +132,10 @@ spec:
                   fieldPath: spec.nodeName
             - name: CSI_ENDPOINT
               value: unix:///csi/csi-provisioner.sock
+            # Provisioner only serves controller RPCs; node daemons are
+            # restarted by the nodeplugin DaemonSet on every node.
+            - name: RESTART_INTERVAL
+              value: "0"
           imagePullPolicy: "IfNotPresent"
           volumeMounts:
             - name: socket-dir

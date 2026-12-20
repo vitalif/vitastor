@@ -88,15 +88,6 @@ func NewNodeServer(driver *Driver) *NodeServer
         volumeLocks: make(map[string]bool),
     }
     ns.cond = sync.NewCond(&ns.mu)
-    if (ns.method == MOUNT_VDUSE)
-    {
-        ns.restoreVduseDaemons()
-    }
-    else if (ns.method == MOUNT_UBLK)
-    {
-        ns.restoreUblkDaemons()
-    }
-    ns.restoreNfsDaemons()
     dur, err := time.ParseDuration(os.Getenv("RESTART_INTERVAL"))
     if (err != nil)
     {
@@ -105,6 +96,15 @@ func NewNodeServer(driver *Driver) *NodeServer
     ns.restartInterval = dur
     if (ns.restartInterval != time.Duration(0))
     {
+        if (ns.method == MOUNT_VDUSE)
+        {
+            ns.restoreVduseDaemons()
+        }
+        else if (ns.method == MOUNT_UBLK)
+        {
+            ns.restoreUblkDaemons()
+        }
+        ns.restoreNfsDaemons()
         go ns.restarter()
     }
     return ns
@@ -153,6 +153,11 @@ func (ns *NodeServer) restarter()
 
 func (ns *NodeServer) restoreVduseDaemons()
 {
+    if st, err := os.Stat(ns.stateDir); err != nil || !st.IsDir()
+    {
+        klog.Warningf("state dir %s is not available, skipping VDUSE recovery", ns.stateDir)
+        return
+    }
     pattern := ns.stateDir+"vitastor-vduse-*.json"
     stateFiles, err := filepath.Glob(pattern)
     if (err != nil)
