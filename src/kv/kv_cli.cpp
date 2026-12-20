@@ -236,8 +236,26 @@ void kv_cli_t::read_cmd()
         cur_cmd_alloc = 65536;
         cur_cmd = (char*)malloc_or_die(cur_cmd_alloc);
     }
-    while (cur_cmd_size < cur_cmd_alloc)
+    while (true)
     {
+        if (cur_cmd_size == cur_cmd_alloc)
+        {
+            bool has_delim = false;
+            for (int i = 0; i < cur_cmd_size; i++)
+            {
+                if (cur_cmd[i] == '\n' || cur_cmd[i] == '\r')
+                {
+                    has_delim = true;
+                    break;
+                }
+            }
+            if (has_delim)
+            {
+                break;
+            }
+            cur_cmd_alloc *= 2;
+            cur_cmd = (char*)realloc_or_die(cur_cmd, cur_cmd_alloc);
+        }
         int r = read(0, cur_cmd+cur_cmd_size, cur_cmd_alloc-cur_cmd_size);
         if (r < 0 && errno != EAGAIN)
             fprintf(stderr, "Error reading from stdin: %s\n", strerror(errno));
