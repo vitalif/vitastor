@@ -135,6 +135,7 @@ struct http_co_t
     void handle_connect_result();
     void submit_read(bool check_timeout);
     void submit_send();
+    void arm_timeout();
     bool handle_read();
 #ifdef WITH_OPENSSL
     bool do_ssl_handshake(bool init_send);
@@ -441,25 +442,37 @@ void http_co_t::send_request(const std::string & host, const std::string & reque
     // the client or started the next request, which armed its own timer
     if (request_timeout > 0 && this->response_callback && timeout_id < 0)
     {
-        timeout_id = tfd->set_timer(request_timeout, false, [this](int timer_id)
-        {
-            stackin();
-            if (state == HTTP_CO_REQUEST_SENT)
-            {
-                // In case of high CPU load, we may not handle etcd responses in time
-                // For this case, first check the socket and only then terminate request with the timeout
-                submit_read(true);
-            }
-            else
-            {
-                close_connection();
-                parsed = { .error = "HTTP request timed out", .status_code = ETIMEDOUT };
-                run_cb_and_clear();
-            }
-            stackout();
-        });
+        arm_timeout();
     }
     stackout();
+}
+
+void http_co_t::arm_timeout()
+{
+    timeout_id = tfd->set_timer(request_timeout, false, [this](int timer_id)
+    {
+        stackin();
+        timeout_id = -1;
+        if (state == HTTP_CO_REQUEST_SENT || state == HTTP_CO_HEADERS_RECEIVED || state == HTTP_CO_CHUNKED)
+        {
+            // In case of high CPU load, we may not handle responses in time
+            // For this case, first check the socket and only then terminate request with the timeout
+            submit_read(true);
+            if (response_callback && timeout_id < 0 &&
+                (state == HTTP_CO_REQUEST_SENT || state == HTTP_CO_HEADERS_RECEIVED || state == HTTP_CO_CHUNKED))
+            {
+                // Response is still incomplete (partial headers or body) - keep waiting
+                arm_timeout();
+            }
+        }
+        else
+        {
+            close_connection();
+            parsed = { .error = "HTTP request timed out", .status_code = ETIMEDOUT };
+            run_cb_and_clear();
+        }
+        stackout();
+    });
 }
 
 void http_post_message(http_co_t *handler, uint8_t type, const std::string & msg)
@@ -1041,12 +1054,6 @@ bool http_co_t::handle_read()
         int pos = response.find("\r\n\r\n");
         if (pos >= 0)
         {
-            if (timeout_id >= 0)
-            {
-                // Timeout is cleared when headers are received
-                tfd->clear_timer(timeout_id);
-                timeout_id = -1;
-            }
             state = HTTP_CO_HEADERS_RECEIVED;
             parse_http_headers(response, &parsed, false);
             if (parsed.status_code == 101 &&
@@ -1054,6 +1061,12 @@ bool http_co_t::handle_read()
                 parsed.headers["upgrade"] == "websocket" &&
                 parsed.headers["connection"] == "upgrade")
             {
+                if (timeout_id >= 0)
+                {
+                    // Timeout is cleared when the websocket is established
+                    tfd->clear_timer(timeout_id);
+                    timeout_id = -1;
+                }
                 // Don't care about validating the key
                 state = HTTP_CO_WEBSOCKET;
                 request = ws_outbox;
@@ -1064,6 +1077,12 @@ bool http_co_t::handle_read()
             else if (parsed.headers["transfer-encoding"] == "chunked")
             {
                 state = HTTP_CO_CHUNKED;
+                if (want_streaming && timeout_id >= 0)
+                {
+                    // A streaming response is not bounded by the request timeout
+                    tfd->clear_timer(timeout_id);
+                    timeout_id = -1;
+                }
             }
             else if (parsed.headers["connection"] != "close")
             {
@@ -1151,6 +1170,11 @@ bool http_co_t::handle_read()
         }
         else
         {
+            if (timeout_id >= 0)
+            {
+                tfd->clear_timer(timeout_id);
+                timeout_id = -1;
+            }
             if (!keepalive)
                 close_connection();
             else
@@ -1190,6 +1214,11 @@ bool http_co_t::handle_read()
         else if (parsed.eof)
         {
             // Normal response
+            if (timeout_id >= 0)
+            {
+                tfd->clear_timer(timeout_id);
+                timeout_id = -1;
+            }
             if (!keepalive)
                 close_connection();
             else

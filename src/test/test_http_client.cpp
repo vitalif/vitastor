@@ -8,9 +8,11 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <time.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/epoll.h>
+#include <netinet/in.h>
 #include <map>
 #include <functional>
 
@@ -203,11 +205,85 @@ static void test_server_keepalive_resets_headers()
     printf("test_server_keepalive_resets_headers passed\n");
 }
 
+static void test_body_timeout(const char *response_headers)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(lfd >= 0);
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    assert(bind(lfd, (sockaddr*)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    assert(getsockname(lfd, (sockaddr*)&addr, &alen) == 0);
+    assert(listen(lfd, 8) == 0);
+    std::map<int, std::pair<bool, std::function<void(int, int)>>> handlers;
+    timerfd_manager_t tfd(nullptr);
+    tfd.set_fd_handler = [&](int fd, bool writable, std::function<void(int, int)> cb)
+    {
+        if (cb)
+            handlers[fd] = { writable, std::move(cb) };
+        else
+            handlers.erase(fd);
+    };
+    std::string err;
+    http_context_t *ctx = http_context_init(&tfd, "", "", "", false, err);
+    assert(ctx && err == "");
+    http_co_t *cli = http_init(ctx);
+    std::string host = std::string("127.0.0.1:")+std::to_string(ntohs(addr.sin_port));
+    std::string recv_err;
+    bool done = false;
+    http_request(cli, host, request, { .timeout = 100, .keepalive = true }, [&](http_message_t *msg)
+    {
+        recv_err = msg->error;
+        done = true;
+    });
+    int sfd = accept(lfd, NULL, NULL);
+    assert(sfd >= 0);
+    assert(!handlers.empty());
+    int cfd = handlers.begin()->first;
+    auto on_event = [&](int events)
+    {
+        auto it = handlers.find(cfd);
+        assert(it != handlers.end());
+        auto cb = it->second.second;
+        cb(cfd, events);
+    };
+    // Complete the TCP connection and send the request
+    on_event(EPOLLOUT);
+    std::string req;
+    char rbuf[1024];
+    while (req.find("\r\n\r\n") == std::string::npos)
+    {
+        ssize_t r = recv(sfd, rbuf, sizeof(rbuf), 0);
+        assert(r > 0);
+        req.append(rbuf, r);
+    }
+    // Send only the response headers, then stall the body
+    assert(send(sfd, response_headers, strlen(response_headers), 0) == (ssize_t)strlen(response_headers));
+    on_event(EPOLLIN);
+    assert(!done);
+    // The request timeout must still be armed while the body is incomplete
+    tfd.tick((timespec){ .tv_sec = 1 });
+    if (!done)
+        fprintf(stderr, "error: request hung after response headers without body\n");
+    assert(done);
+    assert(recv_err.find("timed out") != std::string::npos);
+    http_close(cli);
+    http_destroy(cli);
+    http_context_destroy(ctx);
+    close(sfd);
+    close(lfd);
+}
+
 int main(int narg, char *args[])
 {
     test_sync_error_leaves_no_timer(FAIL_REQUEST);
     test_sync_error_leaves_no_timer(FAIL_REQUEST_NEXT_IN_CB);
     test_sync_error_leaves_no_timer(FAIL_WEBSOCKET);
     test_server_keepalive_resets_headers();
+    test_body_timeout("HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: keep-alive\r\n\r\n");
+    test_body_timeout("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n");
     return 0;
 }
