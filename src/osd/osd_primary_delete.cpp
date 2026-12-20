@@ -200,7 +200,8 @@ resume_10: ;
             return;
         }
         // Submit tombstones / legacy deletes
-        op_data->fact_ver = op_data->target_ver;
+        if (pg.enable_tombstones)
+            op_data->fact_ver = op_data->target_ver;
         if (!pg.enable_tombstones && immediate_commit != IMMEDIATE_ALL)
         {
             // Only for fsync mode and legacy delete: remember delete version

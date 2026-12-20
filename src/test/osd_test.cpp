@@ -3835,6 +3835,62 @@ void test_partial_write_object_state_refs()
     printf("test_partial_write_object_state_refs passed\n");
 }
 
+// A legacy (tombstones-off) delete must send and remember V+1 as its version;
+// targeting 0 made v1 writes fail with -EEXIST or reuse old versions
+void test_legacy_delete_version()
+{
+    printf("test_legacy_delete_version\n");
+
+    osd_test_fixture_t f;
+    f.peer_tombstones = false;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+        { { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "none" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+    });
+    f.connect_peer(2);
+
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    object_id oid = { .inode = inode, .stripe = 0 };
+    // v7 is present on both members
+    f.reply_local_list({ { oid, 7 } }, 1);
+    f.reply_peer_list(2, { { oid, 7 } }, 1);
+    f.pump();
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+    assert(!f.pg(1, 1).enable_tombstones);
+
+    int delete_retval = -1;
+    auto *del = new osd_op_t();
+    del->op_type = OSD_OP_IN;
+    del->client_id = 0;
+    del->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+    del->req.rw.header.id = 1;
+    del->req.rw.header.opcode = OSD_OP_DELETE;
+    del->req.rw.inode = inode;
+    del->req.rw.offset = 0;
+    del->req.rw.len = 0;
+    del->callback = [&delete_retval](osd_op_t *op) { delete_retval = op->reply.hdr.retval; };
+    f.exec(del);
+    f.bs_zero_read_ok(7);
+
+    auto *bd = f.bs->take(BS_OP_DELETE);
+    assert(bd->version == 8);
+    auto *sd = f.peer_take(2, OSD_OP_SEC_DELETE);
+    assert(sd->req.sec_del.version == 8);
+    bd->retval = 0;
+    bd->callback(bd);
+    f.peer_complete(sd, 0);
+    assert(delete_retval == 0);
+    assert(f.pg(1, 1).del_version.at(oid).ver == 8);
+    delete del;
+
+    printf("test_legacy_delete_version passed\n");
+}
+
 // A repeated delete of an already deleted object must succeed as a no-op.
 // The fact-version read of the repeat sees ENOENT - that must resolve to
 // "nothing to delete", not to an error.
@@ -6484,6 +6540,7 @@ int main(int narg, char *args[])
     test_repeated_partial_write_unmarks_outdated();
     test_partial_write_to_misplaced_object();
     test_partial_write_object_state_refs();
+    test_legacy_delete_version();
     test_repeated_delete_is_noop();
     test_read_enoent_waits_behind_running_delete();
     test_read_enoent_without_racing_op_marks_corrupted();
