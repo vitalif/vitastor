@@ -137,6 +137,7 @@ spec:
         - name: run-vitastor-csi
           hostPath:
             path: /run/vitastor-csi
+            type: DirectoryOrCreate
         - name: lib-modules
           hostPath:
             path: /lib/modules
