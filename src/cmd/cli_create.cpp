@@ -695,25 +695,23 @@ std::function<bool(cli_result_t &)> cli_tool_t::start_create(json11::Json cfg)
     if (!cfg["enc_key"].is_null())
     {
         image_creator->set_key = true;
+        image_creator->enc_key = cfg["enc_key"].string_value();
         if (image_creator->enc_key == "random")
         {
             uint8_t newkey[64];
             RAND_bytes(newkey, 64);
             image_creator->enc_key = tohexstr(newkey, 64);
         }
-        else
+        else if (image_creator->enc_key != "" &&
+            image_creator->enc_key.substr(0, strlen(VAULT_KEY_PREFIX)) != VAULT_KEY_PREFIX &&
+            (!ishexstr(image_creator->enc_key) || image_creator->enc_key.size() != 128))
         {
-            image_creator->enc_key = cfg["enc_key"].string_value();
-            if (image_creator->enc_key != "" &&
-                image_creator->enc_key.substr(0, strlen(VAULT_KEY_PREFIX)) != VAULT_KEY_PREFIX &&
-                (!ishexstr(image_creator->enc_key) || image_creator->enc_key.size() != 128))
+            delete image_creator;
+            return [](cli_result_t & result)
             {
-                return [](cli_result_t & result)
-                {
-                    result = (cli_result_t){ .err = EINVAL, .text = "Encryption key is not a 512-bit hex string, not \"\" and not \"random\"" };
-                    return true;
-                };
-            }
+                result = (cli_result_t){ .err = EINVAL, .text = "Encryption key is not a 512-bit hex string, not \"\" and not \"random\"" };
+                return true;
+            };
         }
     }
     image_creator->new_owner = cfg["owner"].string_value();
