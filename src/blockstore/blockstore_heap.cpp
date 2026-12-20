@@ -262,12 +262,15 @@ blockstore_heap_t::blockstore_heap_t(blockstore_disk_t *dsk, uint8_t *buffer_are
 {
     assert(dsk->meta_block_size < 32768);
     assert(dsk->meta_area_size > 0);
-    assert(dsk->journal_len > 0);
     meta_alloc = new multilist_index_t(meta_block_count, META_ALLOC_LEVELS+1, 2);
     block_info.resize(meta_block_count);
     assert(dsk->block_count <= 0xFFFF0000);
-    data_alloc = new allocator_t(dsk->block_count);
-    buffer_alloc = new multilist_alloc_t(dsk->journal_len / dsk->bitmap_granularity, dsk->data_block_size / dsk->bitmap_granularity - 1);
+    // Tools may construct the heap without data/buffer geometry (manual
+    // dump-meta/write-meta file forms)
+    data_alloc = dsk->block_count ? new allocator_t(dsk->block_count) : NULL;
+    buffer_alloc = dsk->journal_len
+        ? new multilist_alloc_t(dsk->journal_len / dsk->bitmap_granularity, dsk->data_block_size / dsk->bitmap_granularity - 1)
+        : NULL;
 }
 
 blockstore_heap_t::~blockstore_heap_t()
@@ -431,7 +434,7 @@ corrupted_object:
                 goto corrupted_object;
             }
             if ((wr->type() == BS_HEAP_BIG_INTENT || wr->type() == BS_HEAP_BIG_WRITE) &&
-                wr->big().block_num >= dsk->block_count)
+                dsk->block_count && wr->big().block_num >= dsk->block_count)
             {
                 fprintf(stderr, "Error: big_write or big_intent entry %jx:%jx v%ju block_num is too large: %u > %ju. Metadata is incompatible with current parameters. ",
                     wr->inode, wr->stripe, wr->version, wr->big_intent().block_num, dsk->block_count);

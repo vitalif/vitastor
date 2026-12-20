@@ -45,4 +45,10 @@ if echo '[{"type":"big_write","inode":"0x1","stripe":"0x0","ver":1,"offset":0,"l
 fi
 format_green "write-journal short journal rejected ok"
 
+# Manual file-based heap metadata forms must not abort on uninitialized layout fields
+truncate -s 2M ./testdata/bin/heapmanual.img
+echo '{"version":"3.0","meta_block_size":4096,"data_block_size":131072,"bitmap_granularity":4096,"data_csum_type":"none","csum_block_size":0,"entries":[]}' | \
+    build/src/disk_tool/vitastor-disk write-meta --io cached ./testdata/bin/heapmanual.img 0 1048576
+build/src/disk_tool/vitastor-disk dump-meta --io cached ./testdata/bin/heapmanual.img 4096 0 1048576 | jq -e '.version == "3.0" and .entries == []'
+
 format_green OK

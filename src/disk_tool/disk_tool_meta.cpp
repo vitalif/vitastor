@@ -54,7 +54,7 @@ close_error:
         {
             goto csum_unknown;
         }
-        if (!dsk.journal_len && !with_data)
+        if (with_data && !dsk.journal_len)
         {
             fprintf(stderr, "Buffer area (former journal) location must be specified to dump \"heap\" with data\n");
             goto close_error;
@@ -293,7 +293,7 @@ int disk_tool_t::dump_meta()
                 dump_heap_entry(heap, obj);
         },
         [this](uint64_t block_num, clean_disk_entry *entry, uint8_t *bitmap) { dump_meta_entry(block_num, entry, bitmap); },
-        true, true
+        dump_with_data, true
     );
     if (r == 0)
         printf("\n]}\n");
@@ -624,6 +624,10 @@ int disk_tool_t::write_json_heap(json11::Json meta, json11::Json journal)
     dsk.data_csum_type = new_meta_hdr->data_csum_type;
     dsk.bitmap_granularity = new_meta_hdr->bitmap_granularity;
     dsk.clean_entry_bitmap_size = (new_meta_hdr->data_block_size / new_meta_hdr->bitmap_granularity + 7) / 8;
+    dsk.meta_block_size = new_meta_hdr->meta_block_size;
+    dsk.meta_area_size = new_meta_len;
+    if (new_journal_len)
+        dsk.journal_len = new_journal_len;
     new_journal_buf = NULL;
     if (new_journal_len)
     {
