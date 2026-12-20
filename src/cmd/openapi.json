@@ -963,6 +963,8 @@
                     "inode": { "type": "integer", "format": "uint64", "description": "Single inode number to list" },
                     "min_inode": { "type": "integer", "format": "uint64", "description": "Minimum inode number to list" },
                     "max_inode": { "type": "integer", "format": "uint64", "description": "Maximum inode number to list" },
+                    "min_offset": { "type": "integer", "format": "uint64", "description": "Minimum object offset within inode to list" },
+                    "max_offset": { "type": "integer", "format": "uint64", "description": "Maximum object offset within inode to list" },
                     "object_state": {
                         "type": "array",
                         "items": { "type": "string", "enum": [ "degraded", "misplaced", "incomplete", "corrupted", "inconsistent" ] },

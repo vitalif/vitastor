@@ -33,6 +33,14 @@ std::vector<uint64_t> parse_uint64_list(json11::Json val)
     return ret;
 }
 
+static uint64_t parse_uint64_option(const json11::Json & val)
+{
+    if (val.is_number())
+        return val.uint64_value();
+    // to support 0x...
+    return stoull_full(val.string_value(), 0);
+}
+
 struct cli_describe_t
 {
     uint64_t object_state = 0;
@@ -91,9 +99,9 @@ struct cli_describe_t
             }
         }
         only_pg = cfg["pg"].uint64_value();
-        min_inode = cfg["inode"].uint64_value();
-        min_offset = stoull_full(cfg["min_offset"].string_value(), 0);
-        max_offset = stoull_full(cfg["max_offset"].string_value(), 0);
+        min_inode = parse_uint64_option(cfg["inode"]);
+        min_offset = parse_uint64_option(cfg["min_offset"]);
+        max_offset = parse_uint64_option(cfg["max_offset"]);
         if (min_inode)
         {
             if (!INODE_POOL(min_inode))
@@ -102,8 +110,8 @@ struct cli_describe_t
         }
         else
         {
-            min_inode = stoull_full(cfg["min_inode"].string_value(), 0); // to support 0x...
-            max_inode = stoull_full(cfg["max_inode"].string_value(), 0);
+            min_inode = parse_uint64_option(cfg["min_inode"]);
+            max_inode = parse_uint64_option(cfg["max_inode"]);
             if (!min_inode && !max_inode && only_pool)
             {
                 min_inode = (uint64_t)only_pool << (64-POOL_ID_BITS);
@@ -114,7 +122,7 @@ struct cli_describe_t
         // The OSD ends the listing at (max_inode, max_offset) inclusive
         if (max_inode && cfg["max_offset"].is_null())
             max_offset = UINT64_MAX;
-        only_osds = parse_uint64_list(cfg["osds"]);
+        only_osds = parse_uint64_list(!cfg["osd"].is_null() ? cfg["osd"] : cfg["osds"]);
         object_state = stoull_full(cfg["object_state"].string_value(), 0);
         if (!object_state && cfg["object_state"].is_string())
         {
