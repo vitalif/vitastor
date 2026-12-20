@@ -924,13 +924,16 @@ class Mon
             this.updating_total_stats = true;
             try
             {
-                this.update_total_stats().catch(console.error);
+                this.update_total_stats().catch(console.error).finally(() =>
+                {
+                    this.updating_total_stats = false;
+                });
             }
             catch (e)
             {
                 console.error(e);
+                this.updating_total_stats = false;
             }
-            this.updating_total_stats = false;
         }, this.config.mon_stats_timeout);
     }
 
