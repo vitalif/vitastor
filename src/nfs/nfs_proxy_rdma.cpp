@@ -121,7 +121,7 @@ struct nfs_rdma_context_t
 
     ~nfs_rdma_context_t();
     void handle_rdmacm_events();
-    void rdmacm_accept(rdma_cm_event *ev);
+    rdma_cm_id *rdmacm_accept(rdma_cm_event *ev);
     void rdmacm_established(rdma_cm_event *ev);
 };
 
@@ -247,6 +247,7 @@ void nfs_rdma_context_t::handle_rdmacm_events()
 {
     rdma_cm_event *ev = NULL;
     std::vector<nfs_client_t*> stop_clients;
+    std::vector<rdma_cm_id*> destroy_ids;
     while (1)
     {
         int r = rdma_get_cm_event(rdmacm_evch, &ev);
@@ -259,7 +260,9 @@ void nfs_rdma_context_t::handle_rdmacm_events()
         }
         if (ev->event == RDMA_CM_EVENT_CONNECT_REQUEST)
         {
-            rdmacm_accept(ev);
+            auto destroy_id = rdmacm_accept(ev);
+            if (destroy_id)
+                destroy_ids.push_back(destroy_id);
         }
         else if (ev->event == RDMA_CM_EVENT_CONNECT_ERROR ||
             ev->event == RDMA_CM_EVENT_REJECTED ||
@@ -303,20 +306,25 @@ void nfs_rdma_context_t::handle_rdmacm_events()
             exit(1);
         }
     }
-    // Stop only after flushing all events, otherwise rdma_destroy_id infinitely waits for pthread_cond
+    // Destroy failed accepts and stop clients only after flushing all events,
+    // otherwise rdma_destroy_id infinitely waits for pthread_cond
+    for (auto id: destroy_ids)
+    {
+        if (rdma_destroy_id(id) != 0)
+            fprintf(stderr, "Failed to destroy RDMA-CM ID: %s (code %d)\n", strerror(errno), errno);
+    }
     for (auto cli: stop_clients)
     {
         cli->stop();
     }
 }
 
-void nfs_rdma_context_t::rdmacm_accept(rdma_cm_event *ev)
+rdma_cm_id *nfs_rdma_context_t::rdmacm_accept(rdma_cm_event *ev)
 {
     nfs_rdma_dev_state_t *conn_dev = nfs_rdma_dev_state_t::create(ev->id, rdma_malloc_round_to, rdma_max_unused_buffers);
     if (!conn_dev)
     {
-        rdma_destroy_id(ev->id);
-        return;
+        return ev->id;
     }
     ibv_qp_init_attr init_attr = {
         .send_cq = conn_dev->cq,
@@ -335,8 +343,7 @@ void nfs_rdma_context_t::rdmacm_accept(rdma_cm_event *ev)
     {
         fprintf(stderr, "Failed to create a queue pair via RDMA-CM: %s (code %d)\n", strerror(errno), errno);
         delete conn_dev;
-        rdma_destroy_id(ev->id);
-        return;
+        return ev->id;
     }
     assert(ev->id->qp->send_cq == conn_dev->cq);
     assert(ev->id->qp->recv_cq == conn_dev->cq);
@@ -370,7 +377,7 @@ void nfs_rdma_context_t::rdmacm_accept(rdma_cm_event *ev)
         fprintf(stderr, "Failed to accept RDMA-CM connection: %s (code %d)\n", strerror(errno), errno);
         rdma_destroy_qp(ev->id);
         delete conn_dev;
-        rdma_destroy_id(ev->id);
+        return ev->id;
     }
     else
     {
@@ -409,6 +416,7 @@ void nfs_rdma_context_t::rdmacm_accept(rdma_cm_event *ev)
         // Post initial receive requests
         conn->post_initial_receives();
     }
+    return NULL;
 }
 
 nfs_rdma_conn_t::~nfs_rdma_conn_t()
