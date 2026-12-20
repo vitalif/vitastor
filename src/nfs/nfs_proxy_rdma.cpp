@@ -839,7 +839,16 @@ void nfs_rdma_conn_t::handle_io()
                     read_chunk_count++;
                 conn->cur_send -= read_chunk_count;
                 conn->cur_rdma_reads -= read_chunk_count;
-                conn->client->handle_rpc_op(rop);
+                if (wc[i].status == IBV_WC_SUCCESS)
+                {
+                    conn->client->handle_rpc_op(rop);
+                }
+                else
+                {
+                    // RDMA READ did not fill the chunk buffer - don't decode and commit stale data
+                    rop->rdma_error = ERR_CHUNK;
+                    rpc_queue_reply(rop);
+                }
                 // Retry send for corner cases of exceeded max_send_wr
                 conn->post_send();
             }
