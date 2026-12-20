@@ -291,7 +291,7 @@ recalc:
     {
         entries_per_block = entries_per_meta_block(sizeof(heap_big_write_t) + clean_dyn_size,
             meta_block_size, data_block_size, bitmap_granularity, csum_block_size);
-        min_meta_len = (block_count+entries_per_block-1) / entries_per_block * meta_block_size;
+        min_meta_len = (1 + (block_count+entries_per_block-1) / entries_per_block) * meta_block_size;
     }
     else if (meta_format == BLOCKSTORE_META_FORMAT_V1)
     {

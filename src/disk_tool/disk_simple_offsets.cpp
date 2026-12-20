@@ -153,7 +153,7 @@ void disk_tool_simple_offsets(json11::Json cfg, bool json_output)
             meta_reserve = 1;
         check_entry_size(min_object_size);
         uint32_t entries_per_block = device_block_size / min_object_size;
-        meta_size = device_block_size * (uint64_t)((object_count+entries_per_block-1) / entries_per_block * meta_reserve);
+        meta_size = device_block_size * (uint64_t)((1 + (object_count+entries_per_block-1) / entries_per_block) * meta_reserve);
     }
     else if (meta_format == BLOCKSTORE_META_FORMAT_V2)
     {

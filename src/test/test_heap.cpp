@@ -3951,6 +3951,44 @@ void test_stale_version(bool csum)
 
 // FIXME: Add a test for big_intent, incl. explicit_complete with big_intent over big_write over deletion over big_write :)
 
+void test_min_meta_len_superblock()
+{
+    blockstore_disk_t dsk;
+    std::map<std::string, std::string> config;
+    config["meta_format"] = "3";
+    config["data_csum_type"] = "none";
+    dsk.parse_config(config);
+    dsk.data_device = "data";
+    dsk.meta_device = "meta";
+    dsk.journal_device = "journal";
+    dsk.data_device_size = 2*128*1024;
+    dsk.meta_device_size = 2*4096;
+    dsk.journal_device_size = 4*1024*1024;
+    dsk.calc_lengths();
+    assert(dsk.block_count == 2);
+    assert(dsk.clean_entry_bitmap_size == 4 && dsk.clean_dyn_size == 8);
+    // 52-byte heap entries fit 78 per block, so 2 data blocks need 1 metadata block plus 1 superblock block
+    assert(dsk.min_meta_len == 2*4096);
+    dsk.check_lengths();
+    std::vector<uint8_t> buffer_area(dsk.journal_len);
+    blockstore_heap_t heap(&dsk, buffer_area.data());
+    assert(heap.get_meta_total_space() == 4096);
+    heap.finish_recheck();
+    dsk.meta_device_size = 4096;
+    dsk.calc_lengths();
+    bool threw = false;
+    try
+    {
+        dsk.check_lengths();
+    }
+    catch (const std::runtime_error & e)
+    {
+        threw = std::string(e.what()).find("Metadata area is too small") != std::string::npos;
+    }
+    assert(threw);
+    printf("OK test_min_meta_len_superblock\n");
+}
+
 int main(int narg, char *args[])
 {
     test_mvcc(false);
@@ -4005,5 +4043,6 @@ int main(int narg, char *args[])
     test_start_double_claim_reuse();
     test_stale_version(false);
     test_stale_version(true);
+    test_min_meta_len_superblock();
     return 0;
 }
