@@ -60,6 +60,7 @@ struct snap_remover_t
     std::map<inode_t,int> sources;
     std::map<inode_t,uint64_t> inode_used;
     std::map<inode_t,uint64_t> merge_children; // inode => mod_revision
+    std::map<inode_t,inode_config_t> merge_children_cfg; // inode => config when the deletion started
     std::vector<inode_t> chain_list;
     std::map<inode_t,int> inverse_candidates;
     inode_t inverse_parent = 0, inverse_child = 0;
@@ -152,7 +153,7 @@ resume_1:
         {
             if (child_it->first == inverse_child)
                 continue;
-            if (!recheck_cfg(child_it->first, child_it->second, &merge_child_cfg, true))
+            if (!recheck_child(child_it->first, &merge_child_cfg, true))
                 return;
             if (!merge_child_cfg.num || !merge_child_cfg.parent_id)
                 continue;
@@ -162,7 +163,7 @@ resume_1:
 resume_2:
             while (!wait_result(2))
                 return;
-            if (!recheck_cfg(child_it->first, child_it->second, NULL, false))
+            if (!recheck_child(child_it->first, NULL, false))
                 return;
             if (!recheck_cfg(merge_child_cfg.parent_id, merge_parent_rev, NULL, false))
                 return;
@@ -254,6 +255,30 @@ resume_10:
 resume_100:
         // Done
         return;
+    }
+
+    // Growing a child during the merge doesn't affect it: the data is merged into the same offsets
+    // So, unlike other changes, a resize of a child which only grows it doesn't fail the deletion
+    bool is_child_grown(inode_config_t old_cfg, inode_config_t cfg)
+    {
+        if (cfg.size < old_cfg.size)
+            return false;
+        cfg.size = old_cfg.size;
+        return json11::Json(parent->cli->st_cli->serialize_inode_cfg(&cfg)) ==
+            json11::Json(parent->cli->st_cli->serialize_inode_cfg(&old_cfg));
+    }
+
+    bool recheck_child(inode_t ino, inode_config_t *copy, bool allow_enoent)
+    {
+        auto cfg_it = parent->cli->st_cli->inode_config.find(ino);
+        if (cfg_it != parent->cli->st_cli->inode_config.end() &&
+            cfg_it->second.mod_revision != merge_children[ino] &&
+            is_child_grown(merge_children_cfg[ino], cfg_it->second))
+        {
+            merge_children[ino] = cfg_it->second.mod_revision;
+            merge_children_cfg[ino] = cfg_it->second;
+        }
+        return recheck_cfg(ino, merge_children[ino], copy, allow_enoent);
     }
 
     bool recheck_cfg(inode_t ino, uint64_t mod_rev, inode_config_t *copy, bool allow_enoent)
@@ -389,6 +414,7 @@ resume_100:
                     return;
                 }
                 merge_children[ic.second.num] = ic.second.mod_revision;
+                merge_children_cfg[ic.second.num] = ic.second;
                 if (ic.second.readonly || writers_stopped)
                 {
                     inverse_candidates[ic.second.num] = it->second;
