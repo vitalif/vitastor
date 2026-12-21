@@ -164,7 +164,9 @@
                     "properties": {
                         "names": { "type": "array", "items": { "type": "string" }, "description": "Exact image name list to delete" },
                         "writers_stopped": { "type": "boolean", "description": "Allow 'inverse' snapshot deletion optimisation" },
-                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" }
+                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" },
+                        "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                        "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                     }
                 }, {
                     "type": "object",
@@ -172,7 +174,9 @@
                     "properties": {
                         "matching": { "type": "array", "items": { "type": "string" }, "description": "Glob image name patterns to delete" },
                         "writers_stopped": { "type": "boolean", "description": "Allow 'inverse' snapshot deletion optimisation" },
-                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" }
+                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" },
+                        "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                        "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                     }
                 }, {
                     "type": "object",
@@ -181,7 +185,9 @@
                         "from": { "type": "string", "description": "Parent image in a parent-child sequence to delete" },
                         "to": { "type": "string", "description": "Child image in a parent-child sequence to delete" },
                         "writers_stopped": { "type": "boolean", "description": "Allow 'inverse' snapshot deletion optimisation" },
-                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" }
+                        "down_ok": { "type": "boolean", "description": "Continue deletion/merging even if some data will be left on unavailable OSDs" },
+                        "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                        "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                     }
                 } ]
             } } } },
@@ -209,7 +215,9 @@
                 "type": "object",
                 "required": [ "image" ],
                 "properties": {
-                    "image": { "type": "string", "description": "Image name to flatten" }
+                    "image": { "type": "string", "description": "Image name to flatten" },
+                    "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                    "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                 }
             } } } },
             "responses": {
@@ -492,7 +500,9 @@
                     "pool": { "type": "integer", "format": "uint64", "description": "Pool ID" },
                     "inode": { "type": "integer", "format": "uint64", "description": "Inode number" },
                     "min_offset": { "type": "integer", "format": "uint64", "description": "Purge only data starting with specified offset" },
-                    "max_offset": { "type": "integer", "format": "uint64", "description": "Purge only data before specified offset" }
+                    "max_offset": { "type": "integer", "format": "uint64", "description": "Purge only data before specified offset" },
+                    "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                    "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                 }
             } } } },
             "responses": {
@@ -566,7 +576,9 @@
                         "description": "Remove inconsistent copies/parts of objects from these OSDs"
                     },
                     "part": { "type": "integer", "minimum": 0, "maximum": 255, "description": "Only remove EC object part with this number" },
-                    "check": { "type": "boolean", "default": true, "description": "Do safety checks before removing parts" }
+                    "check": { "type": "boolean", "default": true, "description": "Do safety checks before removing parts" },
+                    "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                    "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                 }
             } } } },
             "responses": {
@@ -593,7 +605,9 @@
                     "target": { "type": "string", "description": "Merge target (must be between from and to)" },
                     "delete_source": { "type": "boolean", "description": "Delete source data after merging" },
                     "fsync_interval": { "type": "integer", "format": "uint64", "description": "Fsync every this number of writes during merge" },
-                    "cas": { "type": "boolean", "description": "Use CAS writes to allow online merging" }
+                    "cas": { "type": "boolean", "description": "Use CAS writes to allow online merging" },
+                    "iodepth": { "type": "integer", "format": "uint64", "description": "Send N operations in parallel to each OSD when possible (default 32)" },
+                    "parallel_osds": { "type": "integer", "format": "uint64", "description": "Work with N OSDs in parallel when possible (default 4)" }
                 }
             } } } },
             "responses": {
