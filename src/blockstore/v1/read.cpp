@@ -936,7 +936,9 @@ void blockstore_impl_t::handle_read_event(ring_data_t *data, blockstore_op_t *op
     if (data->res != data->iov.iov_len)
     {
         // read error
-        op->retval = data->res;
+        fprintf(stderr, "Disk read failed for object %jx:%jx v%ju: result is %d, expected %zu\n",
+            op->oid.inode, op->oid.stripe, op->version, data->res, data->iov.iov_len);
+        op->retval = -EIO;
     }
     if (PRIV(op)->pending_ops == 0)
     {

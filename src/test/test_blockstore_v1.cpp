@@ -3518,15 +3518,14 @@ static void test_tombstone_unsupported()
     assert(op.retval == -EOPNOTSUPP);
 }
 
-// A read that fails with an I/O error has to return that error. Checksums of the buffer
-// that the failed read didn't fill must not be verified and turn it into -EDOM
-static void test_read_error_is_not_edom(const char *csum_block_size)
+// Checksums of the buffer that the failed read didn't fill must not be verified
+static void test_read_error_is_eio(const char *csum_block_size, int disk_res)
 {
-    printf("\n-- test_read_error_is_not_edom csum_block_size=%s\n", csum_block_size);
+    printf("\n-- test_read_error_is_eio csum_block_size=%s disk_res=%d\n", csum_block_size, disk_res);
 
     bs_test_t test;
     test.default_cfg();
-    test.config["data_csum_type"] = "crc32c";
+    test.config["data_csum_type"] = csum_block_size[0] ? "crc32c" : "none";
     test.config["csum_block_size"] = csum_block_size;
     test.init();
 
@@ -3547,7 +3546,7 @@ static void test_read_error_is_not_edom(const char *csum_block_size)
     {
         if (sqe->fd != MOCK_DATA_FD || sqe->opcode != IORING_OP_READV || sqe->off < test.dsk().data_offset)
             return false;
-        ((ring_data_t*)sqe->user_data)->res = -EIO;
+        ((ring_data_t*)sqe->user_data)->res = disk_res;
         test.ringloop->mark_completed((ring_data_t*)sqe->user_data);
         failed_reads++;
         return true;
@@ -3583,8 +3582,12 @@ int main(int narg, char *args[])
     test_read_after_flush_verifies_csum("16384", true);
     test_read_after_flush_verifies_csum("4096", false);
     test_read_after_flush_verifies_csum("4096", true);
-    test_read_error_is_not_edom("16384");
-    test_read_error_is_not_edom("4096");
+    test_read_error_is_eio("16384", -EIO);
+    test_read_error_is_eio("4096", -EIO);
+    test_read_error_is_eio("4096", -ENODATA);
+    test_read_error_is_eio("", -ENODATA);
+    test_read_error_is_eio("", 4096);
+    test_read_error_is_eio("", 0);
     test_meta_tail_reload();
     test_write_no_space_eagain();
     test_read_bitmap_of_deleted_object();

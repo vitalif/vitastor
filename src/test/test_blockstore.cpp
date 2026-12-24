@@ -2642,14 +2642,15 @@ static void test_list_limit_tombstone()
     free(lst);
 }
 
-// A read that fails with an I/O error has to return that error. Checksums of the buffer
-// that the failed read didn't fill must not be verified and turn it into -EDOM
-static void test_read_error_is_not_edom()
+// Checksums of the buffer that the failed read didn't fill must not be verified
+static void test_read_error_is_eio(int disk_res, bool csum = true)
 {
-    printf("\n-- test_read_error_is_not_edom\n");
+    printf("\n-- test_read_error_is_eio disk_res=%d csum=%d\n", disk_res, csum);
 
     bs_test_t test;
     test.default_cfg();
+    if (!csum)
+        test.config["data_csum_type"] = "none";
     test.init();
 
     blockstore_op_t op;
@@ -2669,7 +2670,7 @@ static void test_read_error_is_not_edom()
     {
         if (sqe->fd != MOCK_DATA_FD || sqe->opcode != IORING_OP_READV || sqe->off < test.bs->dsk.data_offset)
             return false;
-        ((ring_data_t*)sqe->user_data)->res = -EIO;
+        ((ring_data_t*)sqe->user_data)->res = disk_res;
         test.ringloop->mark_completed((ring_data_t*)sqe->user_data);
         failed_reads++;
         return true;
@@ -3262,7 +3263,10 @@ int main(int narg, char *args[])
     test_big_write_after_redirect_intent();
     test_tombstone();
     test_list_limit_tombstone();
-    test_read_error_is_not_edom();
+    test_read_error_is_eio(-EIO);
+    test_read_error_is_eio(-ENODATA);
+    test_read_error_is_eio(4096, false);
+    test_read_error_is_eio(0, false);
     test_intent_write_during_inflight_read(4096);
     test_intent_write_during_inflight_read(16384);
     test_intent_write_during_inflight_read(0);
