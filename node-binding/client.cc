@@ -3,6 +3,8 @@
 
 #include "addon.h"
 
+#include <deque>
+
 #define NODE_VITASTOR_READ 1
 #define NODE_VITASTOR_WRITE 2
 #define NODE_VITASTOR_DELETE 3
@@ -28,6 +30,8 @@ public:
     {
         callback.Reset();
         buffer_ref.Reset();
+        for (auto & ref: buffer_refs)
+            ref.Reset();
     }
 
     iovec iov;
@@ -39,6 +43,8 @@ public:
     bool with_parents = false;
     Nan::Persistent<v8::Function> callback;
     Nan::Persistent<v8::Value> buffer_ref;
+    // Root each element of a Buffer[] write: the JS array itself is mutable
+    std::deque<Nan::Persistent<v8::Value>> buffer_refs;
 };
 
 static uint64_t get_ui64(const v8::Local<v8::Value> & val)
@@ -238,7 +244,6 @@ NodeVitastorRequest* NodeVitastor::get_write_request(const Nan::FunctionCallback
 
     req->offset = offset;
     req->version = version;
-    req->buffer_ref.Reset(bufarg);
 
     if (bufarg->IsArray())
     {
@@ -247,6 +252,14 @@ NodeVitastorRequest* NodeVitastor::get_write_request(const Nan::FunctionCallback
         for (uint32_t i = 0; i < buffers->Length(); i++)
         {
             auto buffer_obj = Nan::Get(buffers, i).ToLocalChecked();
+            if (!buffer_obj->IsArrayBufferView())
+            {
+                delete req;
+                Nan::ThrowError("write buffer array must contain only Buffers");
+                return NULL;
+            }
+            req->buffer_refs.emplace_back();
+            req->buffer_refs.back().Reset(buffer_obj);
             char *buf = node::Buffer::Data(buffer_obj);
             uint64_t len = node::Buffer::Length(buffer_obj);
             req->iov_list.push_back({ .iov_base = buf, .iov_len = len });
@@ -255,6 +268,13 @@ NodeVitastorRequest* NodeVitastor::get_write_request(const Nan::FunctionCallback
     }
     else
     {
+        if (!bufarg->IsArrayBufferView())
+        {
+            delete req;
+            Nan::ThrowError("write buffer must be a Buffer or an array of Buffers");
+            return NULL;
+        }
+        req->buffer_ref.Reset(bufarg);
         char *buf = node::Buffer::Data(bufarg);
         uint64_t len = node::Buffer::Length(bufarg);
         req->iov = { .iov_base = buf, .iov_len = len };
