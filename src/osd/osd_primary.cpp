@@ -613,6 +613,8 @@ pg_osd_set_state_t *osd_t::mark_partial_write(pg_t & pg, osd_op_t *cur_op)
     {
         // Mark object chunk(s) as outdated
         int changes = 0;
+        bool full = op_data->stripes[0].write_end - op_data->stripes[0].write_start == bs_block_size;
+        uint32_t cured = full ? LOC_OUTDATED|LOC_CORRUPTED|LOC_INCONSISTENT : LOC_OUTDATED;
         for (auto & chunk: new_set)
         {
             bool success = false;
@@ -630,10 +632,10 @@ pg_osd_set_state_t *osd_t::mark_partial_write(pg_t & pg, osd_op_t *cur_op)
                 changes++;
                 chunk.loc_bad = LOC_OUTDATED;
             }
-            else if (success && (chunk.loc_bad & LOC_OUTDATED))
+            else if (success && (chunk.loc_bad & cured))
             {
                 changes++;
-                chunk.loc_bad &= ~LOC_OUTDATED;
+                chunk.loc_bad &= ~cured;
             }
         }
         // Add OSDs which took the new version, but weren't in the set (new locations of a misplaced object)

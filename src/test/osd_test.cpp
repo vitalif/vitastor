@@ -3648,6 +3648,102 @@ void test_repeated_partial_write_unmarks_outdated()
     printf("test_repeated_partial_write_unmarks_outdated passed\n");
 }
 
+void test_refused_full_write_clears_bad_mark(bool inconsistent, bool local_refused)
+{
+    printf("test_refused_full_write_clears_bad_mark(inconsistent=%d, local_refused=%d)\n", inconsistent, local_refused);
+
+    osd_test_fixture_t f;
+    f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1, { { 1, 2 } });
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+    f.connect_peer(2);
+    inode_t inode = INODE_WITH_POOL(1, 1);
+    f.reply_local_list({ { { inode, 0 }, 1 } }, 1);
+    f.reply_peer_list(2, { { { inode, 0 }, 1 } }, 1);
+    f.pump();
+    assert(f.pg(1, 1).state == PG_ACTIVE);
+
+    int retval = -1;
+    int read_len = inconsistent ? 131072 : 4096;
+    auto *read = make_self_rw(inconsistent ? OSD_OP_SCRUB : OSD_OP_READ, inode, 0, inconsistent ? 0 : read_len);
+    read->callback = [&](osd_op_t *op) { retval = op->reply.hdr.retval; };
+    f.exec(read);
+    auto *local_read = f.bs->take(BS_OP_READ);
+    memset(local_read->buf, 0x11, read_len);
+    local_read->version = 1;
+    local_read->retval = inconsistent ? read_len : -EIO;
+    local_read->callback(local_read);
+    auto *peer_read = f.peer_take(2, OSD_OP_SEC_READ);
+    memset(peer_read->iov.buf[0].iov_base, 0x22, read_len);
+    peer_read->reply.sec_rw.version = 1;
+    f.peer_complete(peer_read, read_len);
+    assert(retval == (inconsistent ? 0 : read_len));
+    delete read;
+    assert(f.pg(1, 1).state == (PG_ACTIVE|(inconsistent ? PG_HAS_INCONSISTENT : PG_HAS_DEGRADED|PG_HAS_CORRUPTED)));
+
+    auto *write = make_write_op(inode, 0, 131072, 0xab);
+    write->callback = [&](osd_op_t *op) { retval = op->reply.hdr.retval; };
+    f.exec(write);
+    if (inconsistent)
+    {
+        auto *ver_read = f.bs->take(BS_OP_READ);
+        assert(!ver_read->len);
+        ver_read->version = 1;
+        ver_read->retval = 0;
+        ver_read->callback(ver_read);
+    }
+    else
+    {
+        auto *ver_read = f.peer_take(2, OSD_OP_SEC_READ);
+        assert(!ver_read->req.sec_rw.len);
+        ver_read->reply.sec_rw.version = 1;
+        f.peer_complete(ver_read, 0);
+    }
+    if (local_refused)
+    {
+        auto *local_write = f.bs->take(BS_OP_WRITE_STABLE);
+        local_write->retval = -ENOSPC;
+        local_write->callback(local_write);
+        f.peer_write_ok(2, OSD_OP_SEC_WRITE_STABLE, 2);
+    }
+    else
+    {
+        f.bs_write_ok(BS_OP_WRITE_STABLE, 2);
+        f.peer_complete(f.peer_take(2, OSD_OP_SEC_WRITE_STABLE), -ENOSPC);
+    }
+    assert(retval == -ENOSPC);
+    delete write;
+    assert(f.pg(1, 1).state == (PG_ACTIVE|PG_HAS_DEGRADED));
+
+    read = make_self_rw(OSD_OP_READ, inode, 0, 4096);
+    read->callback = [&](osd_op_t *op) { retval = op->reply.hdr.retval; };
+    f.exec(read);
+    if (local_refused)
+    {
+        assert(f.bs->queued.empty());
+        peer_read = f.peer_take(2, OSD_OP_SEC_READ);
+        peer_read->reply.sec_rw.version = 2;
+        f.peer_complete(peer_read, 4096);
+    }
+    else
+    {
+        local_read = f.bs->take(BS_OP_READ);
+        local_read->version = 2;
+        local_read->retval = 4096;
+        local_read->callback(local_read);
+    }
+    assert(retval == 4096);
+    delete read;
+
+    printf("test_refused_full_write_clears_bad_mark(inconsistent=%d, local_refused=%d) passed\n", inconsistent, local_refused);
+}
+
 // A partially failed write to a misplaced object must record the OSDs that
 // took the new version, even if the object wasn't on them before.
 //
@@ -6590,6 +6686,9 @@ int main(int narg, char *args[])
     test_pg_epoch_bump_blocks_write_until_reported();
     test_ec42_inconsistent_read();
     test_repeated_partial_write_unmarks_outdated();
+    for (bool inconsistent: { false, true })
+        for (bool local_refused: { false, true })
+            test_refused_full_write_clears_bad_mark(inconsistent, local_refused);
     test_partial_write_to_misplaced_object();
     test_partial_write_object_state_refs();
     test_legacy_delete_version();
