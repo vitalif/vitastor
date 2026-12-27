@@ -761,7 +761,8 @@ resume_100:
                 "/config/inode/"+std::to_string(INODE_POOL(ino))+
                 "/"+std::to_string(INODE_NO_POOL(ino))
             );
-            inode_cfg.deleted = true;
+            inode_config_t new_cfg = inode_cfg;
+            new_cfg.deleted = true;
             cmp.push_back(json11::Json::object {
                 { "target", "MOD" },
                 { "key", inode_cfg_key },
@@ -771,7 +772,7 @@ resume_100:
             ok.push_back(json11::Json::object {
                 { "request_put", json11::Json::object {
                     { "key", inode_cfg_key },
-                    { "value", base64_encode(json11::Json(parent->cli->st_cli->serialize_inode_cfg(&inode_cfg)).dump()) },
+                    { "value", base64_encode(json11::Json(parent->cli->st_cli->serialize_inode_cfg(&new_cfg)).dump()) },
                 } },
             });
         }
@@ -793,6 +794,12 @@ resume_100:
                 result = (cli_result_t){ .err = EAGAIN, .text = "Some layers between "+from_name+" and "+to_name+" were modified during deletion" };
                 state = 100;
                 return;
+            }
+            for (inode_t ino: chain_list)
+            {
+                auto it = parent->cli->st_cli->inode_config.find(ino);
+                if (it != parent->cli->st_cli->inode_config.end())
+                    it->second.deleted = true;
             }
             mark_del_rev = res["header"]["revision"].uint64_value();
             if (parent->progress)

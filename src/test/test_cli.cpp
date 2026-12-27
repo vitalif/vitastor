@@ -151,8 +151,83 @@ void test_rm_osd_history_retry()
     printf("[ok] rm-osd history retry after CAS conflict\n");
 }
 
+// mark_deleted() serialized copies of the inode configs with deleted=true for
+// its etcd transaction, but must not mutate the shared inode_config cache until
+// the transaction succeeds. A failed CAS (or a concurrent request reading the
+// cache while it is in flight) would otherwise persist deleted=true on a live
+// image.
+static void test_failed_mark_deleted_does_not_corrupt_cache()
+{
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int, bool, std::function<void(int, int)>) {});
+    ring_loop_t ringloop(8);
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, json11::Json::object{}, std::unique_ptr<etcd_state_client_t>(mock));
+    cli_tool_t tool;
+    tool.cli = cli;
+    tool.ringloop = &ringloop;
+    tool.json_output = true;
+
+    mock->set("/vitastor/config/pools", json11::Json::object {
+        { "1", json11::Json::object {
+            { "name", "testpool" },
+            { "scheme", "replicated" },
+            { "pg_size", 2 },
+            { "pg_minsize", 1 },
+            { "pg_count", 1 },
+            { "failure_domain", "osd" },
+            { "immediate_commit", "all" },
+        } }
+    });
+    mock->set("/vitastor/config/inode/1/1", json11::Json::object {
+        { "name", "parent" },
+        { "size", (uint64_t)4096 },
+    });
+    mock->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "child" },
+        { "size", (uint64_t)4096 },
+        { "parent_id", (uint64_t)INODE_WITH_POOL(1, 1) },
+    });
+    mock->resume();
+    assert(cli->st_cli->inode_config.count(INODE_WITH_POOL(1, 1)));
+    assert(cli->st_cli->inode_config.count(INODE_WITH_POOL(1, 2)));
+
+    mock->pause();
+    cli_result_t result = {};
+    auto cb = tool.start_rm(json11::Json::object {
+        { "from", "parent" },
+        { "to", "child" },
+    });
+    assert(!cb(result));
+    assert(tool.waiting == 1);
+    assert(mock->queue.size() == 1);
+    // The transaction payload asks for deleted=true, but the shared cache
+    // entries must still be untouched while the request is in flight.
+    assert(!cli->st_cli->inode_config.at(INODE_WITH_POOL(1, 1)).deleted);
+    assert(!cli->st_cli->inode_config.at(INODE_WITH_POOL(1, 2)).deleted);
+
+    // Concurrent modification of a chain member makes the CAS fail without a
+    // watch event for our cache entries (the etcd value is what the other writer
+    // wrote, not deleted=true)
+    etcd_store.data.at("/vitastor/config/inode/1/1").mod_revision =
+        etcd_store.data.at("/vitastor/config/inode/1/1").mod_revision + 100;
+    mock->resume();
+    assert(cb(result));
+    assert(result.err == EAGAIN);
+    assert(!cli->st_cli->inode_config.at(INODE_WITH_POOL(1, 1)).deleted);
+    assert(!cli->st_cli->inode_config.at(INODE_WITH_POOL(1, 2)).deleted);
+    assert(etcd_store.data.at("/vitastor/config/inode/1/1").value.find("deleted") == std::string::npos);
+    assert(etcd_store.data.at("/vitastor/config/inode/1/2").value.find("deleted") == std::string::npos);
+
+    delete cli;
+    delete tfd;
+    printf("[ok] test_failed_mark_deleted_does_not_corrupt_cache\n");
+}
+
 int main(int argc, char *argv[])
 {
     test_rm_osd_history_retry();
+    test_failed_mark_deleted_does_not_corrupt_cache();
     return 0;
 }
