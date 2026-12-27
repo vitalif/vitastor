@@ -518,6 +518,90 @@ void test_scrub_drops_gone_misplaced_copy()
     printf("test_scrub_drops_gone_misplaced_copy passed\n");
 }
 
+// Scrub removing the last object from a PG state map must report the updated PG state.
+// Covers both the direct removal path (no outdated copies) and scrub_recalc_state()
+// when an outdated copy is left behind but its version is also gone.
+void test_scrub_reports_clean_state_after_removal()
+{
+    for (int with_outdated = 0; with_outdated < 2; with_outdated++)
+    {
+        printf("test_scrub_reports_clean_state_after_removal(%s)\n", with_outdated ? "outdated" : "direct");
+
+        osd_test_fixture_t f;
+        f.configure_replicated_pool(/*pool_id*/ 1, /*pg_size*/ 2, /*pg_minsize*/ 1, /*pg_count*/ 1,
+            { { 1, 2 } });
+        f.start(json11::Json::object {
+            { "osd_num", 1 },
+            { "etcd_address", "127.0.0.1:2379" },
+            { "immediate_commit", "all" },
+            { "block_size", 131072 },
+            { "bitmap_granularity", 4096 },
+            { "no_recovery", true },
+        });
+        f.connect_peer(2);
+        f.connect_peer(3);
+        f.complete_peering_empty();
+        auto & pg = f.pg(1, 1);
+        assert(pg.state & PG_ACTIVE);
+
+        inode_t inode = INODE_WITH_POOL(1, 1);
+        object_id oid = { .inode = inode, .stripe = 0 };
+        pg_osd_set_t set = with_outdated
+            ? pg_osd_set_t{
+                { .role = 0, .osd_num = 1, .loc_bad = 0 },
+                { .role = 0, .osd_num = 2, .loc_bad = LOC_OUTDATED },
+            }
+            : pg_osd_set_t{
+                { .role = 0, .osd_num = 1, .loc_bad = 0 },
+            };
+        assert(f.add_object_to_set(pg, oid, set, pg.state, 0));
+        assert(pg.state == (PG_ACTIVE | PG_HAS_DEGRADED));
+
+        auto parse_pg_state = [&f]()
+        {
+            auto it = f.etcd_store.data.find("/vitastor/pg/state/1/1");
+            assert(it != f.etcd_store.data.end());
+            std::string err;
+            auto json = json11::Json::parse(it->second.value, err);
+            assert(err == "");
+            return json["state"].array_items();
+        };
+        assert(parse_pg_state() == json11::Json::array({ "active", "has_degraded" }));
+
+        auto *scrub = new osd_op_t();
+        scrub->op_type = OSD_OP_IN;
+        scrub->client_id = 0;
+        scrub->req.rw.header.magic = SECONDARY_OSD_OP_MAGIC;
+        scrub->req.rw.header.id = 2;
+        scrub->req.rw.header.opcode = OSD_OP_SCRUB;
+        scrub->req.rw.inode = inode;
+        scrub->req.rw.offset = 0;
+        scrub->req.rw.len = 0;
+        int scrub_retval = -1;
+        scrub->callback = [&scrub_retval](osd_op_t *op) {
+            scrub_retval = op->reply.hdr.retval;
+        };
+        f.exec(scrub);
+
+        auto *local_read = f.bs->take(BS_OP_READ);
+        local_read->retval = -ENOENT;
+        local_read->callback(local_read);
+        if (with_outdated)
+        {
+            auto *bmp = f.peer_take(2, OSD_OP_SEC_READ_BMP);
+            *(uint64_t*)bmp->buf = 0;
+            f.peer_complete(bmp, 8 + 4);
+        }
+        assert(scrub_retval == 0);
+        delete scrub;
+
+        assert(!f.get_object_state(pg, oid));
+        assert(pg.state == PG_ACTIVE);
+        assert(parse_pg_state() == json11::Json::array({ "active" }));
+        printf("test_scrub_reports_clean_state_after_removal(%s) passed\n", with_outdated ? "outdated" : "direct");
+    }
+}
+
 // Scrub two replicated OSDs that have identical data but *different* bitmaps.
 // The expectation is that scrub detects the mismatch and marks at least one
 // replica as corrupted (or inconsistent) because bitmaps differ even though
@@ -6654,6 +6738,7 @@ int main(int narg, char *args[])
     test_scrub_corruption_persists();
     test_scrub_degraded_clean_object();
     test_scrub_drops_gone_misplaced_copy();
+    test_scrub_reports_clean_state_after_removal();
     test_scrub_recalc_state_pin(false);
     test_scrub_recalc_state_pin(true);
     test_ec33_scrub_only_first_part();

@@ -519,7 +519,7 @@ void osd_t::scrub_check_results(osd_op_t *cur_op)
             INODE_POOL(op_data->oid.inode), op_data->pg_num,
             op_data->oid.inode, op_data->oid.stripe
         );
-        remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, false);
+        remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, true);
         deref_object_state(*op_data->pg, &op_data->object_state, true);
         op_data->object_state = NULL;
         return;
@@ -791,7 +791,7 @@ void osd_t::scrub_recalc_state(osd_op_t *cur_op)
         get_object_osd_set(*op_data->pg, op_data->oid, &object_state);
         if (object_state == op_data->object_state)
         {
-            remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, false);
+            remove_object_from_state(op_data->oid, &op_data->object_state, *op_data->pg, true);
             deref_object_state(*op_data->pg, &op_data->object_state, false);
         }
         return;
