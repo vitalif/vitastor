@@ -60,7 +60,7 @@ void cluster_client_t::on_change_inode_hook(uint64_t inode, bool removed)
         if (it != inode_cache.end())
         {
             auto icache = it->second;
-            for (auto & parent: icache->chain)
+            for (auto & parent: icache->all_parents)
             {
                 inode_cache_children.erase(std::make_pair(parent, inode));
             }
@@ -121,6 +121,7 @@ std::shared_ptr<inode_cache_t> cluster_client_t::inode_cache_get(inode_t ino)
                 break;
             }
             seen.insert(parent_id);
+            icache->all_parents.push_back(parent_id);
             ino_it = st_cli->inode_config.find(parent_id);
             if (INODE_POOL(parent_id) == INODE_POOL(ino))
             {
@@ -222,10 +223,9 @@ std::shared_ptr<inode_cache_t> cluster_client_t::inode_cache_get(inode_t ino)
         icache->op_enc = enc;
     }
     inode_cache[ino] = icache;
-    for (auto & parent: icache->chain)
+    for (auto & parent: icache->all_parents)
     {
-        if (parent != ino)
-            inode_cache_children.insert(std::make_pair(parent, ino));
+        inode_cache_children.insert(std::make_pair(parent, ino));
     }
     return icache;
 }

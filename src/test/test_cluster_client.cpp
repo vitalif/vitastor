@@ -24,6 +24,11 @@ public:
 
     static void test_vault();
     static void test_vault_no_url();
+    static void test_crosspool_icache_children();
+    static std::shared_ptr<inode_cache_t> get_icache(cluster_client_t *cli, inode_t ino)
+    {
+        return cli->inode_cache_get(ino);
+    }
 };
 
 void configure_single_pg_pool(etcd_state_client_mock_t *mock, const char *immediate_commit = "none")
@@ -1820,6 +1825,108 @@ void test_nonringloop_flush_sends_sync()
     printf("[ok] non-ringloop flush sends sync test\n");
 }
 
+// A cross-pool parent is not in icache->chain, but it must still be recorded
+// in inode_cache_children so changes to it invalidate the child's cached
+// parent walk (including has_parent_loop)
+void cluster_client_test_t::test_crosspool_icache_children()
+{
+    json11::Json config;
+    timerfd_manager_t *tfd = new timerfd_manager_t([](int fd, bool wr, std::function<void(int, int)> callback){});
+    etcd_mock_t etcd_store;
+    etcd_state_client_mock_t *mock = new etcd_state_client_mock_t(etcd_store);
+    mock->pause();
+    cluster_client_t *cli = new cluster_client_t(NULL, tfd, config, std::unique_ptr<etcd_state_client_t>(mock));
+
+    auto pool_cfg = [](const std::string &name) {
+        return json11::Json::object {
+            { "name", name },
+            { "scheme", "replicated" },
+            { "pg_size", 2 },
+            { "pg_minsize", 1 },
+            { "pg_count", 1 },
+            { "failure_domain", "osd" },
+            { "immediate_commit", "none" },
+        };
+    };
+    mock->set("/vitastor/config/pools", json11::Json::object {
+        { "1", pool_cfg("pool1") },
+        { "2", pool_cfg("pool2") },
+        { "3", pool_cfg("pool3") },
+    });
+    // C=pool1/2 -> P=pool2/1 -> G=pool1/3 -> C
+    mock->set("/vitastor/config/inode/1/2", json11::Json::object {
+        { "name", "C" }, { "parent_id", 1 }, { "parent_pool", 2 },
+    });
+    mock->set("/vitastor/config/inode/2/1", json11::Json::object {
+        { "name", "P" }, { "parent_id", 3 }, { "parent_pool", 1 },
+    });
+    mock->set("/vitastor/config/inode/1/3", json11::Json::object {
+        { "name", "G" }, { "parent_id", 2 },
+    });
+    // C2=pool1/4 -> P2=pool2/2 -> Q=pool2/5 -> P2 (loop inside pool2)
+    mock->set("/vitastor/config/inode/1/4", json11::Json::object {
+        { "name", "C2" }, { "parent_id", 2 }, { "parent_pool", 2 },
+    });
+    mock->set("/vitastor/config/inode/2/2", json11::Json::object {
+        { "name", "P2" }, { "parent_id", 5 },
+    });
+    mock->set("/vitastor/config/inode/2/5", json11::Json::object {
+        { "name", "Q" }, { "parent_id", 2 },
+    });
+    // C3=pool1/6 -> P3=pool2/3 -> R3=pool3/1
+    mock->set("/vitastor/config/inode/1/6", json11::Json::object {
+        { "name", "C3" }, { "parent_id", 3 }, { "parent_pool", 2 },
+    });
+    mock->set("/vitastor/config/inode/2/3", json11::Json::object {
+        { "name", "P3" }, { "parent_id", 1 }, { "parent_pool", 3 },
+    });
+    mock->set("/vitastor/config/inode/3/1", json11::Json::object {
+        { "name", "R3" },
+    });
+    mock->resume();
+
+    inode_t C = INODE_WITH_POOL(1, 2);
+    inode_t P = INODE_WITH_POOL(2, 1);
+    auto ic = cluster_client_test_t::get_icache(cli, C);
+    assert(ic && ic->has_parent_loop && ic->other_pool_parent_id == P);
+    assert(cli->inode_cache_children.count(std::make_pair(P, C)) == 1);
+
+    // Breaking the cycle at cross-pool parent P must invalidate C's cache
+    mock->set("/vitastor/config/inode/2/1", json11::Json::object {
+        { "name", "P" },
+    });
+    assert(cli->inode_cache.find(C) == cli->inode_cache.end());
+    auto ic2 = cluster_client_test_t::get_icache(cli, C);
+    assert(ic2 && !ic2->has_parent_loop);
+
+    // Deeper cross-pool ancestors must also invalidate the child
+    inode_t C2 = INODE_WITH_POOL(1, 4);
+    inode_t Q = INODE_WITH_POOL(2, 5);
+    auto ic3 = cluster_client_test_t::get_icache(cli, C2);
+    assert(ic3 && ic3->has_parent_loop);
+    assert(cli->inode_cache_children.count(std::make_pair(Q, C2)) == 1);
+    mock->set("/vitastor/config/inode/2/5", json11::Json::object {
+        { "name", "Q" },
+    });
+    assert(cli->inode_cache.find(C2) == cli->inode_cache.end());
+    auto ic4 = cluster_client_test_t::get_icache(cli, C2);
+    assert(ic4 && !ic4->has_parent_loop);
+
+    inode_t C3 = INODE_WITH_POOL(1, 6);
+    inode_t R3 = INODE_WITH_POOL(3, 1);
+    auto ic5 = cluster_client_test_t::get_icache(cli, C3);
+    assert(ic5 && !ic5->has_parent_loop && ic5->other_pool_parent_id == INODE_WITH_POOL(2, 3));
+    assert(cli->inode_cache_children.count(std::make_pair(R3, C3)) == 1);
+    mock->set("/vitastor/config/inode/3/1", json11::Json::object {
+        { "name", "R3" }, { "readonly", true },
+    });
+    assert(cli->inode_cache.find(C3) == cli->inode_cache.end());
+
+    delete cli;
+    delete tfd;
+    printf("[ok] cross-pool inode cache children invalidation test\n");
+}
+
 int main(int narg, char *args[])
 {
     test1();
@@ -1844,5 +1951,6 @@ int main(int narg, char *args[])
     test_on_ready_after_offline_ops();
     test_list_fallback_empty_peers();
     test_nonringloop_flush_sends_sync();
+    cluster_client_test_t::test_crosspool_icache_children();
     return 0;
 }
