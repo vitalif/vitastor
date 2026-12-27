@@ -6013,6 +6013,58 @@ void test_replicated_add_object_to_set_degraded()
     printf("test_replicated_add_object_to_set_degraded passed\n");
 }
 
+// A failed reread of an already corrupted chunk must not clear LOC_CORRUPTED:
+// read_error wins over the read_end > 0 marker of the failed read attempt
+void test_mark_corrupted_keeps_flag_on_failed_reread()
+{
+    printf("test_mark_corrupted_keeps_flag_on_failed_reread\n");
+
+    osd_test_fixture_t f;
+    f.configure_ec_pool(/*data_chunks*/ 2, /*parity_chunks*/ 1, /*primary_osd*/ 1);
+    f.start(json11::Json::object {
+        { "osd_num", 1 },
+        { "etcd_address", "127.0.0.1:2379" },
+        { "immediate_commit", "all" },
+        { "block_size", 131072 },
+        { "bitmap_granularity", 4096 },
+        { "no_recovery", true },
+    });
+    f.connect_peer(2);
+    f.connect_peer(3);
+    f.complete_peering_empty();
+    auto & pg = f.pg(1, 1);
+    assert(pg.state == PG_ACTIVE);
+
+    object_id oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    osd_rmw_stripe_t stripes[3] = {};
+    stripes[0].osd_num = 1;
+    stripes[0].read_error = true;
+    stripes[0].read_end = 4096;
+    stripes[1].osd_num = 2;
+    stripes[1].read_error = true;
+    stripes[1].read_end = 4096;
+    stripes[2].osd_num = 3;
+
+    pg_osd_set_state_t *state = f.mark_object_corrupted(pg, oid, NULL, stripes, false);
+    assert(state != NULL);
+    auto corrupted = [&]()
+    {
+        int n = 0;
+        for (auto & chunk: state->osd_set)
+            if (chunk.osd_num <= 2 && (chunk.loc_bad & LOC_CORRUPTED))
+                n++;
+        return n;
+    };
+    assert(corrupted() == 2);
+
+    pg_osd_set_state_t *state2 = f.mark_object_corrupted(pg, oid, state, stripes, false);
+    assert(state2 == state);
+    state = state2;
+    assert(corrupted() == 2);
+
+    printf("test_mark_corrupted_keeps_flag_on_failed_reread passed\n");
+}
+
 // A read that marks a copy corrupted retries when the object's state changed. Here the
 // object is alone in its state {1 corrupted, 2, 3}, so the swap frees that entry, and the
 // new state may come back at the same address: the read must still retry on OSD 3
@@ -6583,6 +6635,7 @@ int main(int narg, char *args[])
     test_delete_waits_for_stabilize_snapshot();
     test_delete_waits_only_for_covered_objects();
     test_replicated_add_object_to_set_degraded();
+    test_mark_corrupted_keeps_flag_on_failed_reread();
     test_read_eio_retries_when_mark_reuses_state();
     test_tombstone_object_counters();
     test_tombstone_replicated_roles();

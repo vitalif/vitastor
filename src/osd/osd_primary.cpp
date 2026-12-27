@@ -591,7 +591,8 @@ pg_osd_set_state_t *osd_t::mark_object_corrupted(pg_t & pg, object_id oid,
                     changes++;
                     chunk.loc_bad = LOC_CORRUPTED;
                 }
-                else if (stripes[chunk.role].read_end > 0 && !stripes[chunk.role].missing &&
+                else if (!stripes[chunk.role].read_error &&
+                    stripes[chunk.role].read_end > 0 && !stripes[chunk.role].missing &&
                     (chunk.loc_bad & LOC_CORRUPTED))
                 {
                     changes++;

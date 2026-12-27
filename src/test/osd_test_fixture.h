@@ -414,6 +414,12 @@ struct osd_test_fixture_t
         return state;
     }
 
+    pg_osd_set_state_t *mark_object_corrupted(pg_t & pg, object_id oid,
+        pg_osd_set_state_t *prev_state, osd_rmw_stripe_t *stripes, bool ref)
+    {
+        return osd->mark_object_corrupted(pg, oid, prev_state, stripes, ref);
+    }
+
     // peer_take, but NULL instead of abort when the op (or the peer) isn't there
     osd_op_t *peer_take_opt(osd_num_t osd_num, uint64_t opcode)
     {
