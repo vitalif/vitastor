@@ -651,7 +651,12 @@ class Mon
 
     async apply_pool_pgs(results, up_osds, osd_tree, tree_hash)
     {
-        const etcd_request = { compare: [], success: [] };
+        const etcd_request = {
+            compare: [
+                { key: b64(this.config.etcd_prefix+'/config/pools'), target: 'MOD', mod_revision: ''+this.etcd_watch_revision, result: 'LESS' },
+            ],
+            success: [],
+        };
         for (const pool_id in (this.state.pg.config||{}).items||{})
         {
             // We should stop all PGs when deleting a pool or changing its PG count
