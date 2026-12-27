@@ -310,6 +310,13 @@ static void nfs_do_shared_read(nfs_kv_write_state *st, int state)
     {
         st->res = op->retval == op->len ? 0 : (op->retval > 0 ? -EIO : op->retval);
         delete op;
+        if (st->res < 0)
+        {
+            free(st->aligned_buf);
+            st->aligned_buf = NULL;
+            nfs_kv_continue_write(st, state);
+            return;
+        }
         if (st->shdr.magic != SHARED_FILE_MAGIC_V1 || st->shdr.inode != st->ino)
         {
             // Got unrelated data - retry from the beginning
@@ -324,11 +331,6 @@ static void nfs_do_shared_read(nfs_kv_write_state *st, int state)
         }
         else
         {
-            if (st->res < 0)
-            {
-                free(st->aligned_buf);
-                st->aligned_buf = NULL;
-            }
             nfs_kv_continue_write(st, state);
         }
     };
@@ -967,6 +969,12 @@ resume_9:
             nfs_do_shared_read(st, 10);
             return;
 resume_10:
+            if (st->res < 0)
+            {
+                auto cb = std::move(st->cb);
+                cb(st->res);
+                return;
+            }
             nfs_do_unshare_write(st, 11);
             return;
 resume_11:
