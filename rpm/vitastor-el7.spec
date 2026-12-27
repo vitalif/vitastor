@@ -121,8 +121,21 @@ cd ..
 mkdir -p %buildroot/usr/lib/vitastor
 cp -r mon %buildroot/usr/lib/vitastor
 mv %buildroot/usr/lib/vitastor/mon/scripts/make-etcd %buildroot/usr/lib/vitastor/mon/
+cat > %buildroot/usr/lib/vitastor/mon/vitastor-node << 'EOF'
+#!/bin/sh
+. /opt/rh/rh-nodejs12/enable
+exec node "$@"
+EOF
+chmod 0755 %buildroot/usr/lib/vitastor/mon/vitastor-node
+sed -i '1s|^#!/usr/bin/node|#!/usr/lib/vitastor/mon/vitastor-node|' \
+    %buildroot/usr/lib/vitastor/mon/make-etcd %buildroot/usr/lib/vitastor/mon/mon-main.js
+grep -q '^#!/usr/lib/vitastor/mon/vitastor-node$' %buildroot/usr/lib/vitastor/mon/make-etcd || exit 1
+grep -q '^#!/usr/lib/vitastor/mon/vitastor-node$' %buildroot/usr/lib/vitastor/mon/mon-main.js || exit 1
 mkdir -p %buildroot/lib/systemd/system
 cp mon/scripts/vitastor.target mon/scripts/vitastor-mon.service mon/scripts/vitastor-osd@.service %buildroot/lib/systemd/system
+sed -i 's|^ExecStart=node |ExecStart=/usr/lib/vitastor/mon/vitastor-node |' \
+    %buildroot/lib/systemd/system/vitastor-mon.service
+grep -q '^ExecStart=/usr/lib/vitastor/mon/vitastor-node ' %buildroot/lib/systemd/system/vitastor-mon.service || exit 1
 mkdir -p %buildroot/lib/udev/rules.d
 cp mon/scripts/90-vitastor.rules %buildroot/lib/udev/rules.d
 mkdir -p %buildroot/var/lib/one
