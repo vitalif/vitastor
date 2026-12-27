@@ -119,7 +119,7 @@ async function run()
     const num = select_local_etcd(etcds);
     if (copy_to_osd)
     {
-        copy_to_osd_nodes(copy_to_osd, config_dir, use_perms, antietcd_only);
+        await copy_to_osd_nodes(copy_to_osd, config_dir, use_perms, antietcd_only);
         process.exit(0);
     }
     if (tls)
@@ -203,7 +203,7 @@ async function copy_to_osd_nodes(to, dir, use_perms, antietcd_only)
     else
         osd_to_copy.push('antietcd_ca.crt');
     if (use_perms)
-        osd_to_copy.push('osd.crt', 'osd.key', 'client_ca.crt');
+        osd_to_copy.push('osd.crt', 'osd.key', 'client_ca.crt', 'admin_ca.crt', 'admin.crt', 'admin.key');
     console.warn('Copying configuration to OSD nodes '+to.join(', '));
     for (const node of to)
         await system("scp "+dir+"/"+osd_to_copy.join(" "+dir+"/")+" root@"+(node.indexOf(':') >= 0 ? "["+node+"]" : node)+":/etc/vitastor/");
