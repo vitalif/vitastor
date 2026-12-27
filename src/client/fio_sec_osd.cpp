@@ -42,7 +42,7 @@ struct op_buf_t
 
 struct sec_data
 {
-    int connect_fd;
+    int connect_fd = -1;
     /* block_size = 1 << block_order (128KB by default) */
     uint64_t block_order = 17, block_size = 1 << 17;
     std::unordered_map<uint64_t, op_buf_t*> queue;
@@ -158,7 +158,8 @@ static void sec_cleanup(struct thread_data *td)
     sec_data *bsd = (sec_data*)td->io_ops_data;
     if (bsd)
     {
-        close(bsd->connect_fd);
+        if (bsd->connect_fd >= 0)
+            close(bsd->connect_fd);
         delete bsd;
     }
 }
@@ -187,6 +188,8 @@ static int sec_init(struct thread_data *td)
     if (connect(bsd->connect_fd, (sockaddr*)&addr, sizeof(addr)) < 0)
     {
         perror("connect");
+        close(bsd->connect_fd);
+        bsd->connect_fd = -1;
         return 1;
     }
     int one = 1;
@@ -195,11 +198,15 @@ static int sec_init(struct thread_data *td)
     {
 #ifndef SO_ZEROCOPY
         perror("zerocopy send not supported on your system (socket.h misses SO_ZEROCOPY)");
+        close(bsd->connect_fd);
+        bsd->connect_fd = -1;
         return 1;
 #else
         if (setsockopt(bsd->connect_fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) < 0)
         {
             perror("setsockopt zerocopy");
+            close(bsd->connect_fd);
+            bsd->connect_fd = -1;
             return 1;
         }
 #endif
