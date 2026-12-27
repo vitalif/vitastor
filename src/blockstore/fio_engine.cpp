@@ -310,6 +310,7 @@ static enum fio_q_status _bs_queue(struct thread_data *td, struct io_u *io, bool
                         bsd->inflight--;
                         bsd->completed.push_back(io);
                         _bs_retry(bsd, io->offset);
+                        free(op->buf);
                         delete op;
                     };
                     bsd->bs->enqueue_op(stab_op);
