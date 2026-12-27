@@ -205,18 +205,15 @@ std::vector<msgr_rdma_context_t*> msgr_rdma_context_t::create_all(const std::vec
     raw_dev_list = dev_list = ibv_get_device_list(NULL);
     if (!dev_list || !*dev_list)
     {
-        if (errno == -ENOSYS || errno == ENOSYS)
+        if (!dev_list && (errno == -ENOSYS || errno == ENOSYS))
         {
             if (log_level > 0)
                 fprintf(stderr, "No RDMA devices found (RDMA device list returned ENOSYS)\n");
         }
-        else if (!*dev_list)
-        {
-            if (log_level > 0)
-                fprintf(stderr, "No RDMA devices found\n");
-        }
-        else
+        else if (!dev_list)
             fprintf(stderr, "Failed to get RDMA device list: %s\n", strerror(errno));
+        else if (log_level > 0)
+            fprintf(stderr, "No RDMA devices found\n");
         goto cleanup;
     }
 
