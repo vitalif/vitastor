@@ -325,7 +325,7 @@ class VitastorDriver(driver.CloneableImageVD,
         # FIXME: Check if it works at all :-)
         self._execute(
             'qemu-img', 'convert', '-f', 'luks', *opts,
-            'vitastor:image='+vol_name.replace(':', '\\:')+self._qemu_args(),
+            'vitastor:image='+vol_name.replace('\\', '\\\\').replace(':', '\\:')+self._qemu_args(),
             '%sM' % (volume.size * 1024)
         )
         f.close()
@@ -473,7 +473,7 @@ class VitastorDriver(driver.CloneableImageVD,
                 # FIXME use etcd_address in qemu driver
                 kk = 'etcd_host'
             if v:
-                args += ':'+kk.replace('_', '-')+'='+v.replace(':', '\\:')
+                args += ':'+kk.replace('_', '-')+'='+v.replace('\\', '\\\\').replace(':', '\\:')
         return args
 
     def delete_volume(self, volume):
@@ -561,7 +561,7 @@ class VitastorDriver(driver.CloneableImageVD,
             dest_name = utils.convert_str(volume.name)
             self._try_execute(
                 'qemu-img', 'convert', '-f', 'raw', tmp.name, *out_format,
-                'vitastor:image='+dest_name.replace(':', '\\:')+self._qemu_args()
+                'vitastor:image='+dest_name.replace('\\', '\\\\').replace(':', '\\:')+self._qemu_args()
             )
             if encrypted:
                 key_file.close()
@@ -573,7 +573,7 @@ class VitastorDriver(driver.CloneableImageVD,
             vol_name = utils.convert_str(volume.name)
             self._try_execute(
                 'qemu-img', 'convert', '-f', 'raw',
-                'vitastor:image='+vol_name.replace(':', '\\:')+self._qemu_args(),
+                'vitastor:image='+vol_name.replace('\\', '\\\\').replace(':', '\\:')+self._qemu_args(),
                 '-O', 'raw', tmp_file
             )
             # FIXME: Copy directly if the destination image is also in Vitastor

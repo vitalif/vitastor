@@ -336,7 +336,7 @@ index 6f970a3..4c03fb8 100644
 +                return NULL;
 +            }
 +
-+            virBufferStrcat(&buf, "vitastor:image=", src->path, NULL);
++            virBufferEscape(&buf, '\\', "\\:", "vitastor:image=%s", src->path);
 +
 +            if (src->nhosts > 0) {
 +                virBufferAddLit(&buf, ":etcd-host=");
@@ -346,10 +346,10 @@ index 6f970a3..4c03fb8 100644
 +
 +                    /* assume host containing : is ipv6 */
 +                    if (strchr(src->hosts[i].name, ':'))
-+                        virBufferEscape(&buf, '\\', ":", "[%s]",
++                        virBufferEscape(&buf, '\\', "\\:", "[%s]",
 +                                        src->hosts[i].name);
 +                    else
-+                        virBufferAsprintf(&buf, "%s", src->hosts[i].name);
++                        virBufferEscape(&buf, '\\', "\\:", "%s", src->hosts[i].name);
 +
 +                    if (src->hosts[i].port)
 +                        virBufferAsprintf(&buf, "\\:%u", src->hosts[i].port);
@@ -357,10 +357,10 @@ index 6f970a3..4c03fb8 100644
 +            }
 +
 +            if (src->configFile)
-+                virBufferEscape(&buf, '\\', ":", ":config-path=%s", src->configFile);
++                virBufferEscape(&buf, '\\', "\\:", ":config-path=%s", src->configFile);
 +
 +            if (src->query)
-+                virBufferEscape(&buf, '\\', ":", ":etcd-prefix=%s", src->query);
++                virBufferEscape(&buf, '\\', "\\:", ":etcd-prefix=%s", src->query);
 +
 +            ret = virBufferContentAndReset(&buf);
 +            break;

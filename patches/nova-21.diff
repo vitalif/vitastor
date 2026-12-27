@@ -118,14 +118,14 @@ index fbd033690a..74dc59ce87 100644
                          path = f"rbd:{volume_name}:id={username}"
 +                elif connection_info['driver_volume_type'] == 'vitastor':
 +                    volume_name = connection_info['data']['name']
-+                    path = 'vitastor:image='+volume_name.replace(':', '\\:')
++                    path = 'vitastor:image='+volume_name.replace('\\', '\\\\').replace(':', '\\:')
 +                    for k in [ 'config_path', 'etcd_address', 'etcd_prefix' ]:
 +                        if k in connection_info['data']:
 +                            kk = k
 +                            if kk == 'etcd_address':
 +                                # FIXME use etcd_address in qemu driver
 +                                kk = 'etcd_host'
-+                            path += ":"+kk.replace('_', '-')+"="+connection_info['data'][k].replace(':', '\\:')
++                            path += ":"+kk.replace('_', '-')+"="+connection_info['data'][k].replace('\\', '\\\\').replace(':', '\\:')
                  else:
                      path = 'unknown'
                      raise exception.DiskNotFound(location='unknown')
