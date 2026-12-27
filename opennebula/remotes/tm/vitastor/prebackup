@@ -123,6 +123,8 @@ script = <<~EOS
     # Prepare backup folder
     [ -d #{bck_dir} ] && rm -rf #{bck_dir}
 
+    # vm.xml contains the full VM definition including CONTEXT secrets
+    umask 077
     mkdir -p #{bck_dir}
 
     echo "#{Base64.encode64(vm_xml)}" > #{bck_dir}/vm.xml
