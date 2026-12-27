@@ -325,13 +325,18 @@ function POST(url, body, timeout, opts)
             {
                 return;
             }
-            clearTimeout(timer_id);
             let res_body = '';
             res.setEncoding('utf8');
             res.on('error', (error) => ok({ error }));
-            res.on('data', chunk => { res_body += chunk; });
+            res.on('data', chunk =>
+            {
+                res_body += chunk;
+                if (timer_id)
+                    timer_id.refresh();
+            });
             res.on('end', () =>
             {
+                clearTimeout(timer_id);
                 if (res.statusCode != 200)
                 {
                     ok({ error: res_body, code: res.statusCode });
