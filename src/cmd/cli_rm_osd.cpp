@@ -361,7 +361,7 @@ struct rm_osd_t
                     for (auto & osd_json: pgp.second["osd_set"].array_items())
                     {
                         uint64_t osd_num = osd_json.uint64_value();
-                        osd_set.push_back(osd_num == 0 || to_remove.find(osd_num) != to_remove.end() ? 0 : osd_num);
+                        osd_set.push_back(osd_num == 0 || to_remove.find(osd_num) != to_remove.end() ? json11::Json(0) : osd_json);
                     }
                     json11::Json::object new_pg = pgp.second.object_items();
                     new_pg["osd_set"] = osd_set;

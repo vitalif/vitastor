@@ -7,6 +7,7 @@ const assert = require('assert');
 const { recheck_primary, save_new_pgs_txn, count_primaries } = require('./pg_gen.js');
 
 const HOSTS = 6, PER_HOST = 16;
+let stored_primary = (osd_num) => osd_num;
 const host_osds = (h) => Array.from({ length: PER_HOST }, (_, i) => h*PER_HOST+i+1);
 
 function up_except(down)
@@ -35,6 +36,8 @@ function make_state(pg_count, global_config)
         state.pg.config.items[1][pg] = { osd_set, primary: 0 };
     }
     state.pg.config = recheck_primary(state, global_config, up_except([]), {});
+    for (const pg in state.pg.config.items[1])
+        state.pg.config.items[1][pg].primary = stored_primary(state.pg.config.items[1][pg].primary);
     return state;
 }
 
@@ -118,7 +121,8 @@ function test_new_sets_keep_primaries()
     save_new_pgs_txn(save_to, { compare: [], success: [] }, state, '/vitastor', 1, 1, up_except([]), {},
         prev_pgs, new_pgs, [], count_primaries(state.pg.config));
     const mv = moves(state.pg.config, save_to);
-    assert(mv.length > 0 && mv.every(m => !save_to.items[1][m.pg].osd_set.includes(m.from)));
+    assert(mv.length > 0 && mv.every(m => !save_to.items[1][m.pg].osd_set.some(osd => osd == m.from)));
+    assert(Object.values(save_to.items[1]).every(c => c.osd_set.includes(c.primary)), 'a kept primary is saved in the form of its OSD set');
     console.log(`new OSD sets: ${mv.length} primaries moved, only those out of their set`);
 }
 
@@ -212,9 +216,14 @@ function test_several_pools()
 
 const log = console.log;
 console.log = (s) => /^Moving pool/.exec(s) || log(s);
-test_host_restart();
-test_rebalance_when_calm();
-test_new_sets_keep_primaries();
+for (const primary_type of [ Number, String ])
+{
+    stored_primary = primary_type;
+    test_host_restart();
+    test_rebalance_when_calm();
+    test_new_sets_keep_primaries();
+}
+stored_primary = Number;
 test_counts_on_pg_count_change();
 test_several_pools();
 console.log('OK');

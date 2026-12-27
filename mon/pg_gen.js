@@ -60,9 +60,10 @@ function pick_primary(pool_id, pg_num, pool_config, osd_set, up_osds, aff_osds, 
     // Moving a primary restarts the PG on both OSDs: keep a live one while it is a candidate, unless the cluster
     // is calm and it has at least 2 primaries in this pool more than the best one, which gets at most one new PG
     // per pass
-    if (alive_set.includes(cur_primary) && (!gained || gained[best] || (in_pool[cur_primary]||0) <= (in_pool[best]||0)+1))
+    const current = alive_set.find(osd_num => osd_num == cur_primary);
+    if (current && (!gained || gained[best] || (in_pool[current]||0) <= (in_pool[best]||0)+1))
     {
-        return cur_primary;
+        return current;
     }
     return best;
 }
