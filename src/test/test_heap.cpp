@@ -3075,6 +3075,39 @@ void test_intent_write(bool csum)
     printf("OK test_intent_write %s\n", csum ? "csum" : "no_csum");
 }
 
+void test_small_intent_write_csum_size()
+{
+    // Coarse checksums: a small intent write has a non-zero checksum range, so
+    // get_csum_size(heap_entry_t*) must use offset/len like get_size() does
+    blockstore_disk_t dsk;
+    _test_init(dsk, true /*csum*/, [](std::map<std::string, std::string> & config)
+    {
+        config["block_size"] = "32768";
+        config["bitmap_granularity"] = "4096";
+        config["csum_block_size"] = "16384";
+    });
+    std::vector<uint8_t> buffer_area(dsk.journal_device_size);
+    memset(buffer_area.data(), 0xab, 4096);
+    blockstore_heap_t heap(&dsk, buffer_area.data());
+    heap.finish_recheck();
+
+    _test_big_write(heap, dsk, 1, 0, 1, 0x20000, true, 0, 4096, buffer_area.data());
+    _test_small_write(heap, dsk, 1, 0, 2, 0, 4096, 0, true, buffer_area.data(), true);
+
+    object_id oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    heap_entry_t *obj = heap.read_entry(oid);
+    assert(obj);
+    assert(obj->type() == BS_HEAP_INTENT_WRITE);
+    assert(obj->small().offset == 0 && obj->small().len == 4096);
+    assert(heap.get_csum_size(obj) == 4);
+    uint8_t *csums = obj->get_checksums(&heap);
+    assert(csums);
+    uint32_t expected_csum = crc32c(0, buffer_area.data(), 4096);
+    assert(!memcmp(csums, &expected_csum, sizeof(expected_csum)));
+
+    printf("OK test_small_intent_write_csum_size\n");
+}
+
 void test_big_intent_csums()
 {
     blockstore_disk_t dsk;
@@ -4033,6 +4066,7 @@ int main(int narg, char *args[])
     test_full_alloc();
     test_intent_write(true);
     test_intent_write(false);
+    test_small_intent_write_csum_size();
     test_big_intent_csums();
     test_recalc_stats();
     test_redirect_intent_csums();

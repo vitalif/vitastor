@@ -85,7 +85,7 @@ uint32_t blockstore_heap_t::get_small_entry_size(uint32_t offset, uint32_t len)
 
 uint32_t blockstore_heap_t::get_csum_size(heap_entry_t *wr)
 {
-    if (wr->type() == BS_HEAP_SMALL_WRITE)
+    if (wr->type() == BS_HEAP_SMALL_WRITE || wr->type() == BS_HEAP_INTENT_WRITE)
     {
         return get_csum_size(wr->type(), wr->small().offset, wr->small().len);
     }
