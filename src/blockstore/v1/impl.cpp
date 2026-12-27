@@ -620,6 +620,9 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
         FINISH_OP(op);
         return;
     }
+    uint64_t clean_limit = op->list_stable_limit;
+again:
+    stable_count = 0;
     auto max_oid = op->max_oid;
     bool limited = false;
     pool_pg_id_t last_shard_id = 0;
@@ -655,7 +658,7 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
                 .oid = clean_it->first,
                 .version = clean_it->second.version,
             };
-            if (op->list_stable_limit > 0 && stable_count >= op->list_stable_limit)
+            if (clean_limit > 0 && stable_count >= clean_limit)
             {
                 if (!limited)
                 {
@@ -670,8 +673,8 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
             // To maintain the order, we have to include objects in the same range from other shards
             if (last_shard_id != 0 && last_shard_id != shard_it->first)
                 std::sort(stable, stable+stable_count);
-            if (stable_count > op->list_stable_limit)
-                stable_count = op->list_stable_limit;
+            if (stable_count > clean_limit)
+                stable_count = clean_limit;
         }
         last_shard_id = shard_it->first;
     }
@@ -741,11 +744,6 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
                             stable[stable_count++] = dirty_it->first;
                         }
                     }
-                    if (op->list_stable_limit > 0 && stable_count >= op->list_stable_limit)
-                    {
-                        // Stop here
-                        break;
-                    }
                 }
                 else
                 {
@@ -768,6 +766,10 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
             }
         }
     }
+    if (op->list_stable_limit > 0 && stable_count > clean_stable_count)
+    {
+        std::inplace_merge(stable, stable+clean_stable_count, stable+stable_count);
+    }
     // Remove zeroed out stable entries
     int j = 0;
     for (int i = 0; i < stable_count; i++)
@@ -778,6 +780,12 @@ void blockstore_impl_t::process_list(blockstore_op_t *op)
         }
     }
     stable_count = j;
+    if (limited && stable_count < op->list_stable_limit)
+    {
+        free(unstable);
+        clean_limit *= 2;
+        goto again;
+    }
     if (stable_count+unstable_count > stable_alloc)
     {
         stable_alloc = stable_count+unstable_count;

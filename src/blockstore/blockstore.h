@@ -152,7 +152,7 @@ Input:
 - pg_alignment = PG alignment
 - pg_count = PG count or 0 to list all objects
 - pg_number = PG number
-- list_stable_limit = max number of clean objects in the reply
+- list_stable_limit
   it's guaranteed that dirty objects are returned from the same interval,
   i.e. from (min_oid .. min(max_oid, max(returned stable OIDs)))
 - min_oid = min inode/stripe or 0 to list all objects

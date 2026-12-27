@@ -3568,6 +3568,75 @@ static void test_read_error_is_eio(const char *csum_block_size, int disk_res)
     free(read_op.buf);
 }
 
+static void test_limited_list_returns_all_objects(int count, int step, int deleted, bool journaled)
+{
+    printf("\n-- test_limited_list_returns_all_objects count=%d step=%d deleted=%d journaled=%d\n", count, step, deleted, journaled);
+
+    bs_test_t test;
+    test.default_cfg();
+    test.init();
+
+    uint32_t block_size = test.dsk().data_block_size;
+    blockstore_op_t op;
+    op.offset = 0;
+    op.buf = (uint8_t*)memalign_or_die(MEM_ALIGNMENT, block_size);
+    memset(op.buf, 0xAA, block_size);
+    std::map<uint64_t, uint64_t> expected, listed;
+    auto run = [&](int opcode, int num, uint64_t version)
+    {
+        op.opcode = opcode;
+        op.oid = { .inode = 1, .stripe = (uint64_t)num*block_size };
+        op.version = version;
+        op.len = opcode == BS_OP_DELETE ? 0 : block_size;
+        test.exec_op(&op);
+        assert(op.retval == (int)op.len);
+        if (opcode == BS_OP_DELETE)
+            expected.erase(op.oid.stripe);
+        else
+            expected[op.oid.stripe] = version;
+    };
+    for (int i = 0; i < count; i++)
+        run(BS_OP_WRITE_STABLE, i*step, 1);
+    test.force_compaction();
+    for (int i = 0; i < deleted; i++)
+        run(BS_OP_DELETE, i*step, 2);
+    if (journaled)
+    {
+        run(BS_OP_WRITE_STABLE, 0, 2);
+        run(BS_OP_WRITE_STABLE, 0, 3);
+        run(BS_OP_WRITE_STABLE, 1, 1);
+        assert(test.find_dirty_entry(op.oid, 1));
+    }
+
+    const uint32_t limit = 4;
+    uint64_t start = 0;
+    for (int page = 0; page < count; page++)
+    {
+        blockstore_op_t ls = {};
+        ls.opcode = BS_OP_LIST;
+        ls.min_oid = { .inode = 1, .stripe = start };
+        ls.max_oid = { .inode = 1, .stripe = UINT64_MAX };
+        ls.list_stable_limit = limit;
+        test.exec_op(&ls);
+        assert(ls.retval >= 0);
+        auto *list = (obj_ver_id*)ls.buf;
+        for (int i = 0; i < ls.retval; i++)
+        {
+            assert(!listed.count(list[i].oid.stripe));
+            listed[list[i].oid.stripe] = list[i].version;
+        }
+        if (ls.version >= limit)
+            start = list[ls.version-1].oid.stripe+1;
+        free(ls.buf);
+        if (ls.version < limit)
+            break;
+    }
+    printf("listed %zu objects of %zu\n", listed.size(), expected.size());
+    assert(listed == expected);
+
+    free(op.buf);
+}
+
 int main(int narg, char *args[])
 {
     test_preserve_corruption();
@@ -3617,5 +3686,9 @@ int main(int narg, char *args[])
     test_small_write_waits_for_its_own_big_write_imm();
     test_writes_over_delete_released_imm();
     test_tombstone_unsupported();
+    test_limited_list_returns_all_objects(10, 1, 0, false);
+    test_limited_list_returns_all_objects(10, 1, 1, false);
+    test_limited_list_returns_all_objects(20, 1, 12, false);
+    test_limited_list_returns_all_objects(10, 2, 0, true);
     return 0;
 }
