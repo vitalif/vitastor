@@ -155,6 +155,7 @@ class EtcdAdapter
                 this.ws_used_url = cur_addr;
                 const fail = () =>
                 {
+                    clearTimeout(timer_id);
                     ok(false);
                 };
                 this.ws.on('error', fail);
