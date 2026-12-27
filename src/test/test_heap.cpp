@@ -3982,6 +3982,89 @@ void test_stale_version(bool csum)
     printf("OK test_stale_version %s\n", csum ? "csum" : "no_csum");
 }
 
+// A newer rollback may have a smaller version than an older one (see add_rollback()).
+// validate_object() must compare writes against the minimum rollback version, not
+// against the oldest rollback entry, or startup rejects this legal chain.
+// Newest -> oldest: COMMIT(v3), SMALL(v3), ROLLBACK(v3), ROLLBACK(v5),
+// SMALL(v6), SMALL(v4), BIG_STABLE(v1).
+void test_validate_object_rollback_min()
+{
+    int res;
+    blockstore_disk_t dsk;
+    _test_init(dsk, false);
+    std::vector<uint8_t> buffer_area(dsk.journal_device_size);
+    std::vector<uint8_t> tmp;
+    blockstore_heap_t heap(&dsk, buffer_area.data());
+    heap.finish_recheck();
+
+    _test_big_write(heap, dsk, 1, 0, 1, 0, true, 0, 4096, buffer_area.data());
+    _test_small_write(heap, dsk, 1, 0, 4, 4096, 4096, 4096, false, buffer_area.data(), false);
+    _test_small_write(heap, dsk, 1, 0, 6, 8192, 4096, 8192, false, buffer_area.data(), false);
+
+    object_id oid = { .inode = INODE_WITH_POOL(1, 1), .stripe = 0 };
+    heap_entry_t *obj = heap.read_entry(oid);
+    assert(obj);
+    uint32_t mblock = 0;
+    res = heap.add_rollback(obj, 5, &mblock);
+    assert(res == 0);
+    heap.start_block_write(mblock);
+    heap.complete_block_write(mblock);
+
+    obj = heap.read_entry(oid);
+    assert(obj && obj->type() == BS_HEAP_ROLLBACK && obj->version == 5);
+    res = heap.add_rollback(obj, 3, &mblock);
+    assert(res == 0);
+    heap.start_block_write(mblock);
+    heap.complete_block_write(mblock);
+
+    // S4 is already rolled back by ROLLBACK(v3), even though the older
+    // ROLLBACK(v5) has a larger version: add_rollback(2) must not add a new entry
+    obj = heap.read_entry(oid);
+    assert(obj && obj->type() == BS_HEAP_ROLLBACK && obj->version == 3);
+    res = heap.add_rollback(obj, 2, &mblock);
+    assert(res == 0);
+    obj = heap.read_entry(oid);
+    assert(obj && obj->type() == BS_HEAP_ROLLBACK && obj->version == 3);
+
+    _test_small_write(heap, dsk, 1, 0, 3, 12288, 4096, 12288, false, buffer_area.data(), false);
+    obj = heap.read_entry(oid);
+    assert(obj && obj->type() == BS_HEAP_SMALL_WRITE && obj->version == 3);
+    res = heap.add_commit(obj, 3, &mblock);
+    assert(res == 0);
+    heap.start_block_write(mblock);
+    heap.complete_block_write(mblock);
+    obj = heap.read_entry(oid);
+    assert(obj && obj->type() == BS_HEAP_COMMIT && obj->version == 3);
+
+    // Persist and reload: finish_recheck() runs validate_object()
+    assert(heap.get_meta_block_used_space(0) > 0);
+    tmp.resize(dsk.meta_block_size);
+    heap.get_meta_block(0, tmp.data());
+
+    blockstore_heap_t reloaded(&dsk, buffer_area.data());
+    uint64_t entries_loaded = 0;
+    assert(reloaded.load_blocks(0, dsk.meta_block_size, tmp.data(), false, entries_loaded) == 0);
+    reloaded.finish_load();
+    assert(entries_loaded == 7);
+    assert(reloaded.finish_recheck() == 0);
+
+    // Only SMALL(v3) (committed at v3) and BIG_STABLE(v1) are live: v4 and v6
+    // are rolled back by the newer ROLLBACK(v3)
+    obj = reloaded.read_entry(oid);
+    assert(obj);
+    int live = 0;
+    reloaded.iterate_with_stable(obj, UINT64_MAX, [&](heap_entry_t *wr, bool stable)
+    {
+        assert(stable);
+        assert(wr->version == 3 || wr->version == 1);
+        live++;
+        return true;
+    });
+    assert(live == 2);
+
+    printf("OK test_validate_object_rollback_min\n");
+}
+
 // FIXME: Add a test for big_intent, incl. explicit_complete with big_intent over big_write over deletion over big_write :)
 
 void test_min_meta_len_superblock()
@@ -4077,6 +4160,7 @@ int main(int narg, char *args[])
     test_start_double_claim_reuse();
     test_stale_version(false);
     test_stale_version(true);
+    test_validate_object_rollback_min();
     test_min_meta_len_superblock();
     return 0;
 }

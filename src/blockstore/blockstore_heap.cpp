@@ -502,7 +502,8 @@ bool blockstore_heap_t::validate_object(heap_entry_t *obj)
         next_wr = wr;
         if (wr->type() == BS_HEAP_ROLLBACK)
         {
-            rollback_wr = wr;
+            if (!rollback_wr || wr->version < rollback_wr->version)
+                rollback_wr = wr;
             continue;
         }
         if (wr->type() == BS_HEAP_COMMIT)
@@ -2165,7 +2166,8 @@ int blockstore_heap_t::add_rollback(heap_entry_t *obj, uint64_t version, uint32_
                 // All previous writes are already rolled back, stop
                 break;
             }
-            rollback_version = wr->version;
+            if (wr->version < rollback_version)
+                rollback_version = wr->version;
             wr = prev(wr);
             continue;
         }
