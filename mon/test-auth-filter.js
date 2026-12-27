@@ -196,4 +196,89 @@ function test_monitor_legacy_pgs()
 }
 
 test_monitor_legacy_pgs();
-console.log('OK');
+
+// Embedded Antietcd must pass etcd_prefix to the Vitastor auth filter
+async function test_antietcd_prefix()
+{
+    const Module = require('module');
+    const orig_load = Module._load;
+    let last_cfg = null, last_antietcd = null;
+    Module._load = function(request)
+    {
+        if (request === 'antietcd')
+        {
+            return class
+            {
+                constructor(cfg)
+                {
+                    this.cfg = cfg;
+                    last_cfg = cfg;
+                    last_antietcd = this;
+                    // Match antietcd: the auth filter is constructed with the
+                    // AntiEtcd instance and reads its configuration from .cfg
+                    if (cfg.auth_filter)
+                        this.auth_filter = new cfg.auth_filter(this);
+                }
+
+                async start() {}
+            };
+        }
+        return orig_load.apply(this, arguments);
+    };
+    try
+    {
+        const AntiEtcdAdapter = require('./antietcd_adapter.js');
+        await AntiEtcdAdapter.start_antietcd({
+            use_antietcd: true,
+            use_perms: true,
+            etcd_address: 'http://127.0.0.1:2379',
+            etcd_prefix: '/custom',
+        });
+        assert(last_cfg && last_antietcd && last_antietcd.auth_filter);
+        assert.strictEqual(last_cfg.vitastor_prefix, '/custom');
+        assert.strictEqual(last_cfg.cluster_key, '/custom');
+        const filter = last_antietcd.auth_filter;
+        assert.strictEqual(filter.prefix, '/custom');
+        const txn = filter.filter_txn({ user_type: 'mon' }, {
+            compare: [],
+            success: [ { request_put: { key: '/custom/pg/config', value: '{}' } } ],
+        });
+        assert.notStrictEqual(txn, null);
+
+        // Un-normalized prefixes must match the monitor's normalization
+        last_cfg = null;
+        last_antietcd = null;
+        await AntiEtcdAdapter.start_antietcd({
+            use_antietcd: true,
+            use_perms: true,
+            etcd_address: 'http://127.0.0.1:2379',
+            etcd_prefix: 'custom/',
+        });
+        assert(last_cfg && last_antietcd && last_antietcd.auth_filter);
+        assert.strictEqual(last_cfg.vitastor_prefix, '/custom');
+        assert.strictEqual(last_cfg.cluster_key, '/custom');
+        assert.strictEqual(last_antietcd.auth_filter.prefix, '/custom');
+
+        // The default prefix still works when etcd_prefix is not configured
+        last_cfg = null;
+        last_antietcd = null;
+        await AntiEtcdAdapter.start_antietcd({
+            use_antietcd: true,
+            use_perms: true,
+            etcd_address: 'http://127.0.0.1:2379',
+        });
+        assert(last_cfg && last_antietcd && last_antietcd.auth_filter);
+        assert.strictEqual(last_cfg.vitastor_prefix, '/vitastor');
+        assert.strictEqual(last_antietcd.auth_filter.prefix, '/vitastor');
+    }
+    finally
+    {
+        Module._load = orig_load;
+    }
+}
+
+test_antietcd_prefix().then(() => console.log('OK')).catch(e =>
+{
+    console.error(e);
+    process.exit(1);
+});

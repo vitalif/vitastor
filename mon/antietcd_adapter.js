@@ -46,6 +46,9 @@ class AntiEtcdAdapter
             }
             else if (selected.length == 1)
             {
+                const etcd_prefix = (config.etcd_prefix || '/vitastor')
+                    .replace(/\/\/+/g, '/')
+                    .replace(/^\/?(.*[^\/])\/?$/, '/$1');
                 const antietcd_config = {
                     ip: selected[0].ip,
                     port: selected[0].port,
@@ -53,10 +56,11 @@ class AntiEtcdAdapter
                     key: config.antietcd_key,
                     ca: config.client_ca,
                     data: config.antietcd_data_file || ((config.antietcd_data_dir || '/var/lib/vitastor') + '/mon_'+selected[0].port+'.json.gz'),
-                    persist_filter: vitastor_persist_filter({ vitastor_prefix: config.etcd_prefix || '/vitastor' }),
+                    persist_filter: vitastor_persist_filter({ vitastor_prefix: etcd_prefix }),
+                    vitastor_prefix: etcd_prefix,
                     node_id: cluster[selected[0].idx].replace(/^(https?:\/\/)/, ''), // same as in <cluster> below
                     cluster: (cluster.length == 1 ? null : cluster.reduce((a, c) => { a[c.replace(/^(https?:\/\/)/, '')] = c; return a; }, {})),
-                    cluster_key: (config.etcd_prefix || '/vitastor'),
+                    cluster_key: etcd_prefix,
                     stale_read: 1,
                     log_level: 1,
                     logs: { cluster: true },
