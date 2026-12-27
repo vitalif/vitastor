@@ -31,6 +31,8 @@ spec:
       readOnly: false
     - pathPrefix: '/run/mount'
       readOnly: false
+    - pathPrefix: '/run/vitastor-csi'
+      readOnly: false
     - pathPrefix: '/sys'
       readOnly: false
     - pathPrefix: '/lib/modules'
