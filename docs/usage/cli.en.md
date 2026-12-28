@@ -113,6 +113,7 @@ Options:
 -r|--reverse    Sort in descending order
 -n|--count N    Only list first N items
 --ids ID1,ID2   Only list images with specified full IDs
+--parent_ids ID1,ID2  Only list direct children of images with specified full IDs
 --tree          Show image snapshot/clone tree
 ```
 
