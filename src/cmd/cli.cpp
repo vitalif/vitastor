@@ -38,6 +38,7 @@ static const char* help_text =
     "  -r|--reverse    Sort in descending order\n"
     "  -n|--count N    Only list first N items\n"
     "  --ids ID1,ID2   Only list images with specified full IDs\n"
+    "  --parent_ids ID1,ID2  Only list direct children of images with specified full IDs\n"
     "  --tree          Show image snapshot/clone tree\n"
     "\n"
     "vitastor-cli create -s|--size SIZE [OPTIONS] <name>\n"

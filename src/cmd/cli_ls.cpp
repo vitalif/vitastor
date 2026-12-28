@@ -18,6 +18,7 @@ struct image_lister_t
     std::string sort_field;
     std::set<std::string> only_names;
     std::vector<uint64_t> only_ids;
+    std::set<inode_t> only_parent_ids;
     bool reverse = false;
     bool exact = false;
     bool tree = false;
@@ -62,6 +63,10 @@ struct image_lister_t
         for (auto it = begin_it; it != end_it; it++)
         {
             if (!parent->check_image_perm(it->second, false))
+            {
+                continue;
+            }
+            if (only_parent_ids.size() && only_parent_ids.find(it->second.parent_id) == only_parent_ids.end())
             {
                 continue;
             }
@@ -609,6 +614,11 @@ std::function<bool(cli_result_t &)> cli_tool_t::start_ls(json11::Json cfg)
             lister->only_ids.push_back(stoull_full(item));
     for (auto & item: cfg["ids"].array_items())
         lister->only_ids.push_back(item.uint64_value());
+    if (cfg["parent_ids"].is_string())
+        for (auto & item: explode(",", cfg["parent_ids"].string_value(), true))
+            lister->only_parent_ids.insert(stoull_full(item));
+    for (auto & item: cfg["parent_ids"].array_items())
+        lister->only_parent_ids.insert(item.uint64_value());
     return [lister](cli_result_t & result)
     {
         lister->loop();
