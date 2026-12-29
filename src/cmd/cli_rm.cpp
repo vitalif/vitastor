@@ -172,8 +172,10 @@ resume_2:
                 if (np_it == parent->cli->st_cli->inode_config.end() || np_it->second.deleted)
                 {
                     // New parent is marked as deleted => failure
-                    result = (cli_result_t){ .err = ENOENT, .text = "Layer "+parent->cli->st_cli->inode_config
-                        .at(new_parent).name+" is deleted and doesn't accept new children" };
+                    result = (cli_result_t){ .err = ENOENT, .text = "Layer "+
+                        (np_it != parent->cli->st_cli->inode_config.end() ? np_it->second.name : "with inode "+
+                        std::to_string(INODE_NO_POOL(new_parent))+" from pool "+std::to_string(INODE_POOL(new_parent)))+
+                        " is deleted and doesn't accept new children" };
                     state = 100;
                     return;
                 }
