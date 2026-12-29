@@ -89,7 +89,11 @@ struct wildcard_remover_t
             do
             {
                 rank++;
-                cur_id = parent->cli->st_cli->inode_config.at(cur_id).parent_id;
+                auto cur_it = parent->cli->st_cli->inode_config.find(cur_id);
+                // A parent may be missing if it was deleted in parallel
+                if (cur_it == parent->cli->st_cli->inode_config.end())
+                    break;
+                cur_id = cur_it->second.parent_id;
             } while (cur_id && cur_id != parent_id);
             ranks[parent_id] = rank;
         }
