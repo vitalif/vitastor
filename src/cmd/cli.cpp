@@ -277,6 +277,8 @@ static const char* help_text =
     "  Start HTTP server able to handle CLI commands over a REST API. Options:\n"
     "  --bind_address ADDR  Specify server IP address or addresses, separated by space. Default is 127.0.0.1.\n"
     "  --port 8080          Specify server port.\n"
+    "  --socket PATH        Also listen on a unix socket at PATH. With --socket and without --bind_address\n"
+    "                       the server listens only on the socket.\n"
     "  --api_cert FILE      Server TLS certificate.\n"
     "  --api_pkey FILE      Private key for --api_cert.\n"
     "  --cert FILE          Administrator or client certificate used by the server to access the cluster.\n"

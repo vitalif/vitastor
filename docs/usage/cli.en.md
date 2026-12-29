@@ -543,6 +543,7 @@ Options:
 |-----------------------|-------------------------------------------------------------------------------|
 | `--bind_address ADDR` | Server IP address(es), separated by space. Default is `127.0.0.1`.            |
 | `--port 8080`         | Server port. Default is `8080`.                                               |
+| `--socket PATH`       | Also listen on a unix socket at `PATH`. Without `--bind_address` the server listens only on the socket. |
 | `--api_cert FILE`     | Server TLS certificate.                                                       |
 | `--api_pkey FILE`     | Private key for `--api_cert`.                                                 |
 | `--cert FILE`         | Administrator or client certificate used by the server to access the cluster. |
